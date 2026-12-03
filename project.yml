@@ -36,6 +36,8 @@ packages:
     path: Packages/ModSwitcher
   ModRemote:
     path: Packages/ModRemote
+  ModAudio:
+    path: Packages/ModAudio
 
 targets:
   T-Utilities:
@@ -61,6 +63,7 @@ targets:
       - package: ModStats
       - package: ModSwitcher
       - package: ModRemote
+      - package: ModAudio
       - target: AwakeGuard
         embed: true
         codeSign: true

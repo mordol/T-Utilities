@@ -1,3 +1,4 @@
+import ModAudio
 import ModAwake
 import ModCable
 import ModClipboard
@@ -24,5 +25,6 @@ enum AppModules {
         StatsModule.self,
         SwitcherModule.self,
         RemoteModule.self,
+        AudioModule.self,
     ]
 }
