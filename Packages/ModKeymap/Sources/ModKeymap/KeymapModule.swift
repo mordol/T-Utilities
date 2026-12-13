@@ -30,11 +30,26 @@ public final class KeymapModule: TUModule {
     /// Services this module set, with the value they had before (`nil` = never set).
     @ObservationIgnored private var originals: [UInt64: UserKeyMapping?] = [:]
     @ObservationIgnored private var reapply: Task<Void, Never>?
+    @ObservationIgnored private var escapeWatcher: EscapeToASCII?
     private(set) var keymap: Keymap
     /// Connected keyboards.
     private(set) var devices: [DeviceID] = []
     /// Karabiner-Elements' virtual keyboard is present: keyboards it grabs never reach these mappings.
     private(set) var karabinerActive = false
+
+    /// Escape switches to the ASCII-capable layout (for Vim with a Korean input source). Needs Accessibility.
+    var escapeToASCII: Bool {
+        didSet {
+            settings.set(escapeToASCII, for: "escapeToASCII")
+            updateEscapeWatcher()
+        }
+    }
+
+    var isWatchingEscape: Bool { escapeWatcher?.isWatching == true }
+
+    public var status: ModuleStatus {
+        escapeToASCII && !Permission.accessibility.isGranted ? .needsPermission(.accessibility) : .running
+    }
 
     public convenience init(context: ModuleContext) {
         self.init(context: context, makeBackend: { IOKitHIDBackend() })
@@ -44,6 +59,7 @@ public final class KeymapModule: TUModule {
         settings = context.settings
         self.makeBackend = makeBackend
         keymap = Keymap.decoded(context.settings.value("keymap", default: Data?.none))
+        escapeToASCII = context.settings.value("escapeToASCII", default: false)
     }
 
     public func start() async throws {
@@ -51,11 +67,14 @@ public final class KeymapModule: TUModule {
         self.backend = backend
         backend.startWatching { [weak self] in self?.keyboardsChanged() }
         apply()
+        updateEscapeWatcher()
     }
 
     public func stop() async {
         reapply?.cancel()
         reapply = nil
+        escapeWatcher?.stop()
+        escapeWatcher = nil
         guard let backend else { return }
         backend.stopWatching()
         for (registryID, original) in originals {
@@ -84,6 +103,20 @@ public final class KeymapModule: TUModule {
     }
 
     // MARK: - Applying
+
+    /// Runs the Escape watcher only while the module is started and the option is on.
+    private func updateEscapeWatcher() {
+        if escapeToASCII && backend != nil {
+            if escapeWatcher == nil {
+                let watcher = EscapeToASCII()
+                watcher.start()
+                escapeWatcher = watcher
+            }
+        } else {
+            escapeWatcher?.stop()
+            escapeWatcher = nil
+        }
+    }
 
     private func keyboardsChanged() {
         apply()
@@ -138,10 +171,34 @@ public final class KeymapModule: TUModule {
 private struct KeymapSettingsView: View {
     let module: KeymapModule
     @State private var target: KeymapTarget = .allDevices
+    @State private var accessibilityGranted = Permission.accessibility.isGranted
 
     var body: some View {
         let rules = module.keymap.rules(for: target)
         Form {
+            Section {
+                Toggle("ESC를 누르면 영문 입력으로 전환", isOn: Binding(
+                    get: { module.escapeToASCII },
+                    set: { enabled in
+                        module.escapeToASCII = enabled
+                        if enabled && !accessibilityGranted { Permission.accessibility.request() }
+                    }
+                ))
+                if module.escapeToASCII && !accessibilityGranted {
+                    LabeledContent {
+                        Button("허용하기…") { Permission.accessibility.request() }
+                    } label: {
+                        Label("ESC 감지에는 손쉬운 사용 권한이 필요합니다", systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    }
+                }
+            } header: {
+                Text("입력 소스")
+            } footer: {
+                Text("한글 입력 중 Vim 등에서 ESC를 누르면 마지막으로 쓴 영문 자판(ABC 등)으로 바꿉니다. ESC는 그대로 앱에 전달됩니다. 아래에서 다른 키를 escape로 매핑해도 같이 동작합니다.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             Section {
                 Picker("키보드", selection: $target) {
                     ForEach(module.targets, id: \.self) { target in
@@ -176,6 +233,13 @@ private struct KeymapSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        // TCC has no change notification; poll only while this view is visible.
+        .task {
+            while !Task.isCancelled {
+                accessibilityGranted = Permission.accessibility.isGranted
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
         .onChange(of: module.targets) {
             if !module.targets.contains(target) { target = .allDevices }
         }
