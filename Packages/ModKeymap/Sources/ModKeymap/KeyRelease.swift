@@ -1,31 +1,31 @@
 import Carbon.HIToolbox
 import CoreGraphics
+import Foundation
 import TUCore
 
-/// Switches to the last used ASCII-capable keyboard layout (ABC, U.S., …) when Escape is released, so Vim's
-/// normal mode never starts in Korean. Switching on release lets the app handle the Escape press first, in the
-/// input source it was typed in. Escape itself is passed on unchanged.
+/// Watches key releases and reports the ones in `keyCodes` (virtual key codes). Acting on release lets the app
+/// handle the press first, as Karabiner's `to_after_key_up` does. Keys are passed on unchanged.
 @MainActor
-final class EscapeToASCII {
+final class KeyReleaseWatcher {
     private var tap: SupervisedEventTap?
+    private let onRelease: @MainActor (Int64) -> Void
+    var keyCodes: Set<Int64> = []
 
     var isWatching: Bool { tap != nil }
 
-    /// Holding Escape repeats key-downs only, so the release fires once.
-    static func isTrigger(type: CGEventType, keyCode: Int64) -> Bool {
-        type == .keyUp && keyCode == Int64(kVK_Escape)
+    init(onRelease: @escaping @MainActor (Int64) -> Void) {
+        self.onRelease = onRelease
     }
 
     func start() {
         guard tap == nil else { return }
         let tap = SupervisedEventTap(types: [.keyUp], probeType: .keyUp) { [weak self] type, event in
-            let isTrigger = Self.isTrigger(type: type, keyCode: event.getIntegerValueField(.keyboardEventKeycode))
-            // Switch after the tap returns: selecting an input source can take long enough to stall input.
-            if isTrigger {
-                Task { @MainActor [weak self] in
-                    guard self?.isWatching == true else { return }
-                    InputSource.selectASCIICapable()
-                }
+            let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+            guard type == .keyUp, let self, keyCodes.contains(keyCode) else { return false }
+            // Act after the tap returns: switching input sources or launching pmset can stall input.
+            Task { @MainActor [weak self] in
+                guard let self, isWatching else { return }
+                onRelease(keyCode)
             }
             return false
         }
@@ -37,6 +37,26 @@ final class EscapeToASCII {
         tap?.stop()
         tap = nil
     }
+}
+
+enum ReleaseKey {
+    static let escapeKeyCode = Int64(kVK_Escape)
+}
+
+/// System actions behind key releases; faked in tests.
+struct KeyReleaseActions {
+    var selectASCIICapable: @MainActor () -> Void
+    var sleepDisplays: @MainActor () -> Void
+
+    static let system = KeyReleaseActions(
+        selectASCIICapable: { InputSource.selectASCIICapable() },
+        sleepDisplays: {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
+            process.arguments = ["displaysleepnow"]
+            try? process.run()
+        }
+    )
 }
 
 enum InputSource {

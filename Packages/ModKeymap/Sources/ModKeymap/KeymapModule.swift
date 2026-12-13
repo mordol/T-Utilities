@@ -30,36 +30,56 @@ public final class KeymapModule: TUModule {
     /// Services this module set, with the value they had before (`nil` = never set).
     @ObservationIgnored private var originals: [UInt64: UserKeyMapping?] = [:]
     @ObservationIgnored private var reapply: Task<Void, Never>?
-    @ObservationIgnored private var escapeWatcher: EscapeToASCII?
+    @ObservationIgnored private let actions: KeyReleaseActions
+    @ObservationIgnored private var keyWatcher: KeyReleaseWatcher?
     private(set) var keymap: Keymap
     /// Connected keyboards.
     private(set) var devices: [DeviceID] = []
     /// Karabiner-Elements' virtual keyboard is present: keyboards it grabs never reach these mappings.
     private(set) var karabinerActive = false
 
-    /// Escape switches to the ASCII-capable layout (for Vim with a Korean input source). Needs Accessibility.
+    /// Releasing Escape switches to the ASCII-capable layout (for Vim with a Korean input source).
     var escapeToASCII: Bool {
         didSet {
             settings.set(escapeToASCII, for: "escapeToASCII")
-            updateEscapeWatcher()
+            updateKeyWatcher()
         }
     }
 
-    var isWatchingEscape: Bool { escapeWatcher?.isWatching == true }
+    /// Releasing this key puts the displays to sleep.
+    var displaySleepKey: KeyCode? {
+        didSet {
+            settings.set(displaySleepKey?.name, for: "displaySleepKey")
+            updateKeyWatcher()
+        }
+    }
+
+    /// Key-release actions need an event tap, and so Accessibility.
+    var usesKeyRelease: Bool { escapeToASCII || displaySleepKey != nil }
+
+    var isWatchingKeys: Bool { keyWatcher?.isWatching == true }
 
     public var status: ModuleStatus {
-        escapeToASCII && !Permission.accessibility.isGranted ? .needsPermission(.accessibility) : .running
+        usesKeyRelease && !Permission.accessibility.isGranted ? .needsPermission(.accessibility) : .running
     }
 
     public convenience init(context: ModuleContext) {
         self.init(context: context, makeBackend: { IOKitHIDBackend() })
     }
 
-    init(context: ModuleContext, makeBackend: @escaping @MainActor () -> any HIDBackend) {
+    init(
+        context: ModuleContext,
+        makeBackend: @escaping @MainActor () -> any HIDBackend,
+        actions: KeyReleaseActions = .system
+    ) {
         settings = context.settings
         self.makeBackend = makeBackend
+        self.actions = actions
         keymap = Keymap.decoded(context.settings.value("keymap", default: Data?.none))
         escapeToASCII = context.settings.value("escapeToASCII", default: false)
+        displaySleepKey = context.settings.value("displaySleepKey", default: String?.none)
+            .flatMap(KeyCode.named)
+            .flatMap { $0.virtualKeyCode == nil ? nil : $0 }
     }
 
     public func start() async throws {
@@ -67,14 +87,14 @@ public final class KeymapModule: TUModule {
         self.backend = backend
         backend.startWatching { [weak self] in self?.keyboardsChanged() }
         apply()
-        updateEscapeWatcher()
+        updateKeyWatcher()
     }
 
     public func stop() async {
         reapply?.cancel()
         reapply = nil
-        escapeWatcher?.stop()
-        escapeWatcher = nil
+        keyWatcher?.stop()
+        keyWatcher = nil
         guard let backend else { return }
         backend.stopWatching()
         for (registryID, original) in originals {
@@ -104,18 +124,27 @@ public final class KeymapModule: TUModule {
 
     // MARK: - Applying
 
-    /// Runs the Escape watcher only while the module is started and the option is on.
-    private func updateEscapeWatcher() {
-        if escapeToASCII && backend != nil {
-            if escapeWatcher == nil {
-                let watcher = EscapeToASCII()
-                watcher.start()
-                escapeWatcher = watcher
-            }
-        } else {
-            escapeWatcher?.stop()
-            escapeWatcher = nil
+    /// Runs the key-release watcher only while the module is started and a key-release action is on.
+    private func updateKeyWatcher() {
+        guard usesKeyRelease, backend != nil else {
+            keyWatcher?.stop()
+            keyWatcher = nil
+            return
         }
+        if keyWatcher == nil {
+            let watcher = KeyReleaseWatcher { [weak self] keyCode in self?.keyReleased(keyCode) }
+            watcher.start()
+            keyWatcher = watcher
+        }
+        var keyCodes: Set<Int64> = []
+        if escapeToASCII { keyCodes.insert(ReleaseKey.escapeKeyCode) }
+        if let code = displaySleepKey?.virtualKeyCode { keyCodes.insert(code) }
+        keyWatcher?.keyCodes = keyCodes
+    }
+
+    func keyReleased(_ keyCode: Int64) {
+        if escapeToASCII && keyCode == ReleaseKey.escapeKeyCode { actions.selectASCIICapable() }
+        if let code = displaySleepKey?.virtualKeyCode, keyCode == code { actions.sleepDisplays() }
     }
 
     private func keyboardsChanged() {
@@ -177,25 +206,37 @@ private struct KeymapSettingsView: View {
         let rules = module.keymap.rules(for: target)
         Form {
             Section {
-                Toggle("ESC를 누르면 영문 입력으로 전환", isOn: Binding(
+                Toggle("ESC를 놓으면 영문 입력으로 전환", isOn: Binding(
                     get: { module.escapeToASCII },
                     set: { enabled in
                         module.escapeToASCII = enabled
                         if enabled && !accessibilityGranted { Permission.accessibility.request() }
                     }
                 ))
-                if module.escapeToASCII && !accessibilityGranted {
+                Picker("디스플레이 끄기 키", selection: Binding(
+                    get: { module.displaySleepKey },
+                    set: { key in
+                        module.displaySleepKey = key
+                        if key != nil && !accessibilityGranted { Permission.accessibility.request() }
+                    }
+                )) {
+                    Text("없음").tag(KeyCode?.none)
+                    ForEach(KeyCode.releaseKeys, id: \.self) { key in
+                        Text(key.name).tag(KeyCode?.some(key))
+                    }
+                }
+                if module.usesKeyRelease && !accessibilityGranted {
                     LabeledContent {
                         Button("허용하기…") { Permission.accessibility.request() }
                     } label: {
-                        Label("ESC 감지에는 손쉬운 사용 권한이 필요합니다", systemImage: "exclamationmark.triangle.fill")
+                        Label("키 감지에는 손쉬운 사용 권한이 필요합니다", systemImage: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
                     }
                 }
             } header: {
-                Text("입력 소스")
+                Text("키를 놓을 때")
             } footer: {
-                Text("한글 입력 중 Vim 등에서 ESC를 누르면 마지막으로 쓴 영문 자판(ABC 등)으로 바꿉니다. ESC는 그대로 앱에 전달됩니다. 아래에서 다른 키를 escape로 매핑해도 같이 동작합니다.")
+                Text("ESC를 놓으면 마지막으로 쓴 영문 자판(ABC 등)으로 바꿉니다(한글 입력 중 Vim용). 디스플레이 끄기 키를 놓으면 화면을 끕니다(pmset displaysleepnow). 키는 그대로 앱에 전달되고, 모든 키보드에서 동작합니다. 문자 키처럼 자주 쓰는 키를 지정하면 놓을 때마다 화면이 꺼집니다. 수정키는 단축키마다 눌렸다 놓이므로 지정할 수 없습니다. 한 키보드에서만 쓰려면 아래에서 그 키보드의 키를 여기 지정한 키로 매핑하세요.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

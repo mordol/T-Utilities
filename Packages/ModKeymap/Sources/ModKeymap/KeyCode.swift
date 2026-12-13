@@ -1,3 +1,5 @@
+import Carbon.HIToolbox
+
 /// A key as the HID event system sees it: `usage page << 32 | usage` (the value `UserKeyMapping` takes).
 /// Names follow Karabiner-Elements' simple modifications.
 struct KeyCode: Hashable, Codable, Sendable {
@@ -22,6 +24,57 @@ struct KeyCode: Hashable, Codable, Sendable {
 
     /// Picker order.
     static let all: [KeyCode] = table.map(\.code)
+
+    /// macOS virtual key code, what an event tap sees. `nil` for modifiers (a modifier is released after every
+    /// shortcut it was part of) and for keys whose code is not fixed.
+    var virtualKeyCode: Int64? {
+        Self.virtualKeyCodes[name].map(Int64.init)
+    }
+
+    /// Keys a key-release action can watch.
+    static let releaseKeys: [KeyCode] = all.filter { $0.virtualKeyCode != nil }
+
+    private static let virtualKeyCodes: [String: Int] = {
+        var codes: [String: Int] = [
+            "a": kVK_ANSI_A, "b": kVK_ANSI_B, "c": kVK_ANSI_C, "d": kVK_ANSI_D, "e": kVK_ANSI_E, "f": kVK_ANSI_F,
+            "g": kVK_ANSI_G, "h": kVK_ANSI_H, "i": kVK_ANSI_I, "j": kVK_ANSI_J, "k": kVK_ANSI_K, "l": kVK_ANSI_L,
+            "m": kVK_ANSI_M, "n": kVK_ANSI_N, "o": kVK_ANSI_O, "p": kVK_ANSI_P, "q": kVK_ANSI_Q, "r": kVK_ANSI_R,
+            "s": kVK_ANSI_S, "t": kVK_ANSI_T, "u": kVK_ANSI_U, "v": kVK_ANSI_V, "w": kVK_ANSI_W, "x": kVK_ANSI_X,
+            "y": kVK_ANSI_Y, "z": kVK_ANSI_Z,
+        ]
+        codes.merge([
+            "0": kVK_ANSI_0, "1": kVK_ANSI_1, "2": kVK_ANSI_2, "3": kVK_ANSI_3, "4": kVK_ANSI_4, "5": kVK_ANSI_5,
+            "6": kVK_ANSI_6, "7": kVK_ANSI_7, "8": kVK_ANSI_8, "9": kVK_ANSI_9,
+        ]) { $1 }
+        codes.merge([
+            "keypad_0": kVK_ANSI_Keypad0, "keypad_1": kVK_ANSI_Keypad1, "keypad_2": kVK_ANSI_Keypad2,
+            "keypad_3": kVK_ANSI_Keypad3, "keypad_4": kVK_ANSI_Keypad4, "keypad_5": kVK_ANSI_Keypad5,
+            "keypad_6": kVK_ANSI_Keypad6, "keypad_7": kVK_ANSI_Keypad7, "keypad_8": kVK_ANSI_Keypad8,
+            "keypad_9": kVK_ANSI_Keypad9,
+        ]) { $1 }
+        codes.merge([
+            "f1": kVK_F1, "f2": kVK_F2, "f3": kVK_F3, "f4": kVK_F4, "f5": kVK_F5, "f6": kVK_F6, "f7": kVK_F7,
+            "f8": kVK_F8, "f9": kVK_F9, "f10": kVK_F10, "f11": kVK_F11, "f12": kVK_F12, "f13": kVK_F13,
+            "f14": kVK_F14, "f15": kVK_F15, "f16": kVK_F16, "f17": kVK_F17, "f18": kVK_F18, "f19": kVK_F19,
+            "f20": kVK_F20,
+        ]) { $1 }
+        codes.merge([
+            "return_or_enter": kVK_Return, "escape": kVK_Escape, "delete_or_backspace": kVK_Delete,
+            "tab": kVK_Tab, "spacebar": kVK_Space, "hyphen": kVK_ANSI_Minus, "equal_sign": kVK_ANSI_Equal,
+            "open_bracket": kVK_ANSI_LeftBracket, "close_bracket": kVK_ANSI_RightBracket,
+            "backslash": kVK_ANSI_Backslash, "semicolon": kVK_ANSI_Semicolon, "quote": kVK_ANSI_Quote,
+            "grave_accent_and_tilde": kVK_ANSI_Grave, "comma": kVK_ANSI_Comma, "period": kVK_ANSI_Period,
+            "slash": kVK_ANSI_Slash, "non_us_backslash": kVK_ISO_Section,
+            "insert": kVK_Help, "home": kVK_Home, "page_up": kVK_PageUp, "delete_forward": kVK_ForwardDelete,
+            "end": kVK_End, "page_down": kVK_PageDown, "right_arrow": kVK_RightArrow,
+            "left_arrow": kVK_LeftArrow, "down_arrow": kVK_DownArrow, "up_arrow": kVK_UpArrow,
+            "keypad_num_lock": kVK_ANSI_KeypadClear, "keypad_slash": kVK_ANSI_KeypadDivide,
+            "keypad_asterisk": kVK_ANSI_KeypadMultiply, "keypad_hyphen": kVK_ANSI_KeypadMinus,
+            "keypad_plus": kVK_ANSI_KeypadPlus, "keypad_enter": kVK_ANSI_KeypadEnter,
+            "keypad_period": kVK_ANSI_KeypadDecimal, "keypad_equal_sign": kVK_ANSI_KeypadEquals,
+        ]) { $1 }
+        return codes
+    }()
 
     private static let names: [KeyCode: String] = Dictionary(uniqueKeysWithValues: table.map { ($0.code, $0.name) })
 
