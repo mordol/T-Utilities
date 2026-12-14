@@ -36,13 +36,28 @@ struct KeymapModuleTests {
     let rightOption = KeyCode.named("right_option")!
     let f19 = KeyCode.named("f19")!
 
-    private func makeModule(_ backend: FakeBackend, defaults: UserDefaults) -> KeymapModule {
+    private func makeModule(
+        _ backend: FakeBackend,
+        defaults: UserDefaults,
+        checkInterval: Duration = KeymapModule.checkInterval
+    ) -> KeymapModule {
         let context = ModuleContext(
             settings: ModuleSettings(defaults: defaults, moduleID: "keymap"),
             log: ModuleLog(category: "test.keymap"),
             popover: PopoverControl()
         )
-        return KeymapModule(context: context, makeBackend: { backend })
+        return KeymapModule(context: context, makeBackend: { backend }, checkInterval: checkInterval)
+    }
+
+    /// Waits until `condition` holds, up to `timeout`.
+    private func eventually(timeout: Duration = .seconds(2), _ condition: () -> Bool) async -> Bool {
+        let clock = ContinuousClock()
+        let deadline = clock.now + timeout
+        while clock.now < deadline {
+            if condition() { return true }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return condition()
     }
 
     private func makeDefaults() -> UserDefaults {
@@ -175,6 +190,76 @@ struct KeymapModuleTests {
         try await module.start()
         #expect(module.targets == [.allDevices, .device(receiver), .device(split)])
         #expect(!module.isConnected(split))
+        await module.stop()
+    }
+
+    // MARK: - Periodic check
+
+    @Test func periodicCheckAppliesKeymapToKeyboardMissedByRetries() async throws {
+        let backend = FakeBackend()
+        let module = makeModule(backend, defaults: makeDefaults(), checkInterval: .milliseconds(20))
+        module.setRules([KeyRule(from: rightOption, to: f19)], for: .allDevices)
+        try await module.start()
+
+        // The keyboard's service shows up with no connect notification left to report it.
+        backend.services = [KeyboardService(registryID: 7, device: split)]
+        #expect(await eventually { backend.values[7] == splitMapping })
+        #expect(module.devices == [split])
+        await module.stop()
+    }
+
+    @Test func periodicCheckRestoresMappingClearedOutsideTheModule() async throws {
+        let backend = FakeBackend()
+        backend.services = [KeyboardService(registryID: 1, device: split)]
+        let module = makeModule(backend, defaults: makeDefaults(), checkInterval: .milliseconds(20))
+        module.setRules([KeyRule(from: rightOption, to: f19)], for: .allDevices)
+        try await module.start()
+        #expect(backend.values[1] == splitMapping)
+
+        backend.values[1] = nil
+        #expect(await eventually { backend.values[1] == splitMapping })
+        await module.stop()
+    }
+
+    @Test func periodicCheckDoesNotRewriteUnchangedMapping() async throws {
+        let backend = FakeBackend()
+        backend.services = [KeyboardService(registryID: 1, device: split)]
+        let module = makeModule(backend, defaults: makeDefaults(), checkInterval: .milliseconds(20))
+        module.setRules([KeyRule(from: rightOption, to: f19)], for: .allDevices)
+        try await module.start()
+        let writes = backend.writes.count
+
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(backend.writes.count == writes)
+        await module.stop()
+    }
+
+    @Test func periodicCheckStopsWithModule() async throws {
+        let backend = FakeBackend()
+        let module = makeModule(backend, defaults: makeDefaults(), checkInterval: .milliseconds(20))
+        module.setRules([KeyRule(from: rightOption, to: f19)], for: .allDevices)
+        try await module.start()
+        await module.stop()
+        let writes = backend.writes.count
+
+        backend.services = [KeyboardService(registryID: 8, device: split)]
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(backend.writes.count == writes)
+        #expect(backend.values[8] == nil)
+    }
+
+    @Test func reconnectRewritesMappingThatReadsBackAsSet() async throws {
+        let backend = FakeBackend()
+        backend.services = [KeyboardService(registryID: 1, device: split)]
+        let module = makeModule(backend, defaults: makeDefaults())
+        module.setRules([KeyRule(from: rightOption, to: f19)], for: .allDevices)
+        try await module.start()
+        let writes = backend.writes.count
+
+        // Right after a reconnect a mapping can read back as set without taking effect.
+        backend.onChange?()
+        #expect(backend.writes.count == writes + 1)
+        #expect(backend.values[1] == splitMapping)
         await module.stop()
     }
 }

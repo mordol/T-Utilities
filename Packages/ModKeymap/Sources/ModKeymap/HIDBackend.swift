@@ -30,12 +30,15 @@ protocol HIDBackend: AnyObject {
 final class IOKitHIDBackend: HIDBackend {
     private static let mappingKey = "UserKeyMapping" as CFString
 
-    private let client = IOHIDEventSystemClientCreateSimpleClient(kCFAllocatorDefault)
+    /// Replaced on every `keyboardServices()`: a long-lived client stops seeing services connected later
+    /// (a Bluetooth keyboard switched back from another device); a fresh one, like `hidutil`'s, sees them.
+    private var client = IOHIDEventSystemClientCreateSimpleClient(kCFAllocatorDefault)
     private var port: IONotificationPortRef?
     private var iterators: [io_iterator_t] = []
     private var onChange: (@MainActor () -> Void)?
 
     func keyboardServices() -> [KeyboardService] {
+        client = IOHIDEventSystemClientCreateSimpleClient(kCFAllocatorDefault)
         let services = (IOHIDEventSystemClientCopyServices(client) as? [IOHIDServiceClient]) ?? []
         var all: [(service: KeyboardService, isKeyboard: Bool)] = []
         for service in services {
