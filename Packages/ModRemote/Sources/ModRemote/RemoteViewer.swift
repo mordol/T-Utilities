@@ -311,7 +311,7 @@ private struct ViewerToolbar: View {
     let onWidth: @MainActor @Sendable (Int) -> Void
 
     var body: some View {
-        Picker("해상도", selection: Binding(get: { model.maxWidth }, set: onWidth)) {
+        Picker("해상도", selection: Binding(get: { model.maxWidth }, set: { onWidth($0) })) {
             ForEach(ViewerWindowController.widthChoices, id: \.self) { width in
                 Text("최대 폭 \(width)px").tag(width)
             }

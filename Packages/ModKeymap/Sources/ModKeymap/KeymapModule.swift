@@ -9,7 +9,8 @@ import TUUI
 /// No event tap and no permission: macOS remaps the keys itself, per device service.
 ///
 /// Only services this module set are touched, and `stop()` gives them back their previous value. A reconnected
-/// keyboard is a new service without the mapping, so connects are watched and the keymap is applied again.
+/// keyboard is a new service without the mapping, so connects are watched and the keymap is applied again, and
+/// a periodic check catches a service that showed up after those retries.
 @MainActor
 @Observable
 public final class KeymapModule: TUModule {
@@ -21,8 +22,12 @@ public final class KeymapModule: TUModule {
         isBeta: true
     )
 
-    /// A connected keyboard's services show up in the HID event system a little after IOKit reports them.
-    static let reapplyDelays: [Duration] = [.milliseconds(300), .seconds(2)]
+    /// A connected keyboard's services show up in the HID event system a little after IOKit reports them, and a
+    /// mapping set right after a reconnect can read back as set yet not take effect, so these always rewrite it.
+    static let reapplyDelays: [Duration] = [.milliseconds(300), .seconds(2), .seconds(5)]
+    /// How often keyboards are re-checked while running: catches a keyboard whose service appeared after the
+    /// reapply delays (a channel switch during a busy moment, wake from sleep) and a mapping cleared by someone else.
+    static let checkInterval: Duration = .seconds(3)
 
     @ObservationIgnored private let settings: ModuleSettings
     @ObservationIgnored private let makeBackend: @MainActor () -> any HIDBackend
@@ -30,6 +35,8 @@ public final class KeymapModule: TUModule {
     /// Services this module set, with the value they had before (`nil` = never set).
     @ObservationIgnored private var originals: [UInt64: UserKeyMapping?] = [:]
     @ObservationIgnored private var reapply: Task<Void, Never>?
+    @ObservationIgnored private let checkInterval: Duration
+    @ObservationIgnored private var periodicCheck: Task<Void, Never>?
     @ObservationIgnored private let actions: KeyReleaseActions
     @ObservationIgnored private var keyWatcher: KeyReleaseWatcher?
     private(set) var keymap: Keymap
@@ -70,9 +77,11 @@ public final class KeymapModule: TUModule {
     init(
         context: ModuleContext,
         makeBackend: @escaping @MainActor () -> any HIDBackend,
-        actions: KeyReleaseActions = .system
+        actions: KeyReleaseActions = .system,
+        checkInterval: Duration = KeymapModule.checkInterval
     ) {
         settings = context.settings
+        self.checkInterval = checkInterval
         self.makeBackend = makeBackend
         self.actions = actions
         keymap = Keymap.decoded(context.settings.value("keymap", default: Data?.none))
@@ -88,11 +97,21 @@ public final class KeymapModule: TUModule {
         backend.startWatching { [weak self] in self?.keyboardsChanged() }
         apply()
         updateKeyWatcher()
+        let interval = checkInterval
+        periodicCheck = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: interval)
+                guard !Task.isCancelled, let self else { return }
+                self.apply()
+            }
+        }
     }
 
     public func stop() async {
         reapply?.cancel()
         reapply = nil
+        periodicCheck?.cancel()
+        periodicCheck = nil
         keyWatcher?.stop()
         keyWatcher = nil
         guard let backend else { return }
@@ -148,7 +167,7 @@ public final class KeymapModule: TUModule {
     }
 
     private func keyboardsChanged() {
-        apply()
+        apply(rewrite: true)
         reapply?.cancel()
         reapply = Task { [weak self] in
             var elapsed: Duration = .zero
@@ -156,16 +175,18 @@ public final class KeymapModule: TUModule {
                 try? await Task.sleep(for: delay - elapsed)
                 elapsed = delay
                 guard !Task.isCancelled, let self else { return }
-                self.apply()
+                self.apply(rewrite: true)
             }
         }
     }
 
     /// Sets each keyboard service to its keymap, and restores services whose keymap became empty.
-    private func apply() {
+    /// `rewrite` sets mappings that already read back as set (after a reconnect); otherwise only differing ones.
+    private func apply(rewrite: Bool = false) {
         guard let backend else { return }
         let services = backend.keyboardServices()
-        karabinerActive = services.contains { $0.device.isIgnored }
+        let karabiner = services.contains { $0.device.isIgnored }
+        if karabinerActive != karabiner { karabinerActive = karabiner }
         var seen: [DeviceID] = []
         for service in services where !service.device.isIgnored {
             if !seen.contains(service.device) { seen.append(service.device) }
@@ -174,18 +195,19 @@ public final class KeymapModule: TUModule {
                 guard let original = originals.removeValue(forKey: service.registryID) else { continue }
                 backend.setMapping(original ?? [], of: service.registryID)
             } else {
+                let current = backend.mapping(of: service.registryID)
                 if !originals.keys.contains(service.registryID) {
-                    let current = backend.mapping(of: service.registryID)
                     // Already ours: left over from a run that ended without stop() (a crash). Restoring it
                     // would keep the mapping after the module is turned off.
                     originals[service.registryID] = current == mapping ? nil : current
                 }
-                backend.setMapping(mapping, of: service.registryID)
+                // Rewriting an unchanged mapping on every periodic check would be needless churn.
+                if rewrite || current != mapping { backend.setMapping(mapping, of: service.registryID) }
             }
         }
         let present = Set(services.map(\.registryID))
         originals = originals.filter { present.contains($0.key) }
-        devices = seen
+        if devices != seen { devices = seen }
     }
 
     // MARK: - TUModule
@@ -311,7 +333,7 @@ private struct RuleRow: View {
     }
 
     private func keyPicker(_ key: KeyCode, set: @escaping @MainActor (KeyCode) -> Void) -> some View {
-        Picker("", selection: Binding(get: { key }, set: set)) {
+        Picker("", selection: Binding(get: { key }, set: { set($0) })) {
             ForEach(KeyCode.all, id: \.self) { Text($0.name).tag($0) }
         }
         .labelsHidden()
