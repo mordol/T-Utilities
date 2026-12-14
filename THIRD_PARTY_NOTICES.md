@@ -181,6 +181,7 @@ scroll transforms and Logitech HID++ battery reading were adapted (rewritten in 
 - easy-move-resize (MIT, © Daniel Marcotte, https://github.com/dmarcotte/easy-move-resize) — modifier + drag to move/resize a window from anywhere inside it. Idea only; the code is a fresh implementation.
 - Stats (MIT, © Serhiy Mytrovtsiy, https://github.com/exelban/stats) — idea of a menu bar CPU/memory/top-process view. Scope differs (on-demand sampling only); the code is a fresh implementation on public Darwin/Mach APIs.
 - SoundPin (MIT, © realruian, https://github.com/realruian/SoundPin) — idea of pinning default audio devices to a priority list. The code is a fresh, smaller implementation on public CoreAudio APIs.
+- Karabiner-Elements (Unlicense, https://github.com/pqrs-org/Karabiner-Elements) — idea of per-device simple key modifications and its key names. The code is a fresh implementation on the HID event system's public `UserKeyMapping` property; no code copied.
 
 ## KeyboardShortcuts (dependency)
 

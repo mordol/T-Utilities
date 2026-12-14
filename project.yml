@@ -38,6 +38,8 @@ packages:
     path: Packages/ModRemote
   ModAudio:
     path: Packages/ModAudio
+  ModKeymap:
+    path: Packages/ModKeymap
 
 targets:
   T-Utilities:
@@ -64,6 +66,7 @@ targets:
       - package: ModSwitcher
       - package: ModRemote
       - package: ModAudio
+      - package: ModKeymap
       - target: AwakeGuard
         embed: true
         codeSign: true

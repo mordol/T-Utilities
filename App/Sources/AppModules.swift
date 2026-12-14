@@ -4,6 +4,7 @@ import ModCable
 import ModClipboard
 import ModClock
 import ModDictionary
+import ModKeymap
 import ModMouse
 import ModRemote
 import ModStats
@@ -26,5 +27,6 @@ enum AppModules {
         SwitcherModule.self,
         RemoteModule.self,
         AudioModule.self,
+        KeymapModule.self,
     ]
 }
