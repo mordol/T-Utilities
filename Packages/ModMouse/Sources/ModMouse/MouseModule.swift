@@ -521,16 +521,30 @@ private struct ButtonBindingRow: View {
     }
 }
 
-/// Click, then press a key combination (Esc cancels). Captured with a local monitor while recording only.
+/// Click, then press a key combination, or a modifier key alone (left/right kept). Esc cancels. Captured with a
+/// local monitor while recording only.
 private struct KeyRecorder: View {
     let key: KeyStroke?
     let onChange: (KeyStroke?) -> Void
     @State private var monitor: Any?
+    /// A modifier key that went down with nothing else pressed; recorded alone if it comes back up first.
+    @State private var lone: Int?
 
     var body: some View {
         HStack {
             Text("보낼 키").foregroundStyle(.secondary)
             Spacer()
+            if let key, monitor == nil {
+                Picker("횟수", selection: Binding(
+                    get: { key.tapCount },
+                    set: { var changed = key; changed.taps = $0; onChange(changed) }
+                )) {
+                    ForEach(KeyStroke.tapChoices, id: \.self) { Text($0 == 1 ? "누르는 동안" : "\($0)번 연속").tag($0) }
+                }
+                .labelsHidden()
+                .fixedSize()
+                .help("1번: 버튼을 누르는 동안 키를 누름. 2·3번: 버튼을 누를 때 키를 그만큼 빠르게 연속 입력")
+            }
             Button(monitor != nil ? "키를 누르세요… (Esc 취소)" : (key.map(Self.describe) ?? "녹화하려면 클릭")) {
                 monitor == nil ? startRecording() : stopRecording()
             }
@@ -546,12 +560,28 @@ private struct KeyRecorder: View {
     }
 
     private func startRecording() {
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+        lone = nil
+        let taps = key?.tapCount ?? 1
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { event in
             let modifiers = event.modifierFlags.intersection(KeyStroke.modifierMask)
+            if event.type == .flagsChanged {
+                let code = Int(event.keyCode)
+                guard let modifierKey = KeyStroke.modifierKeys[code] else { return nil }
+                let isDown = event.modifierFlags.contains(NSEvent.ModifierFlags(rawValue: UInt(modifierKey.flag.rawValue)))
+                if isDown {
+                    // Only a modifier pressed on its own can become the key.
+                    lone = modifiers == NSEvent.ModifierFlags(rawValue: UInt(modifierKey.flag.rawValue)) ? code : nil
+                } else if lone == code {
+                    onChange(KeyStroke(keyCode: code, modifiers: [], taps: taps))
+                    stopRecording()
+                }
+                return nil
+            }
+            lone = nil
             if event.keyCode == 0x35, modifiers.isEmpty {
                 stopRecording()
             } else {
-                onChange(KeyStroke(keyCode: Int(event.keyCode), modifiers: modifiers))
+                onChange(KeyStroke(keyCode: Int(event.keyCode), modifiers: modifiers, taps: taps))
                 stopRecording()
             }
             return nil
@@ -561,9 +591,13 @@ private struct KeyRecorder: View {
     private func stopRecording() {
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
+        lone = nil
     }
 
     static func describe(_ key: KeyStroke) -> String {
+        if let modifierKey = key.modifierKey {
+            return modifierKey.name
+        }
         let shortcut = KeyboardShortcuts.Shortcut(
             KeyboardShortcuts.Key(rawValue: key.keyCode),
             modifiers: NSEvent.ModifierFlags(rawValue: key.modifiers)

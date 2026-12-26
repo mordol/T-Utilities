@@ -2,21 +2,79 @@ import AppKit
 import Foundation
 import IOKit.hid
 
-/// A key (with modifiers) a mouse button presses: down with the button, up with it.
+/// A key (with modifiers) a mouse button presses. With one tap it goes down with the button and up with it; with
+/// more taps it is tapped that many times when the button goes down (e.g. right ⌥ twice for apps that use a
+/// double-tapped modifier as their shortcut). The key may be a modifier key on its own, left or right.
 struct KeyStroke: Codable, Hashable, Sendable {
     /// macOS virtual key code (same as the Carbon key code).
     var keyCode: Int
     /// `NSEvent.ModifierFlags` raw value (⌘⌥⌃⇧ only); the same bits as `CGEventFlags`.
     var modifiers: UInt
+    /// Nil in settings saved before taps existed.
+    var taps: Int?
 
     static let modifierMask: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
+    static let tapChoices = [1, 2, 3]
 
-    init(keyCode: Int, modifiers: NSEvent.ModifierFlags) {
+    init(keyCode: Int, modifiers: NSEvent.ModifierFlags, taps: Int = 1) {
         self.keyCode = keyCode
         self.modifiers = modifiers.intersection(Self.modifierMask).rawValue
+        self.taps = taps
     }
 
+    var tapCount: Int { max(taps ?? 1, 1) }
     var flags: CGEventFlags { CGEventFlags(rawValue: UInt64(modifiers)) }
+
+    /// A modifier key itself: its generic flag and the device-dependent left/right bit (IOLLEvent.h NX_DEVICE*).
+    struct ModifierKey {
+        let flag: CGEventFlags
+        let deviceBit: UInt64
+        let name: String
+    }
+
+    static let modifierKeys: [Int: ModifierKey] = [
+        0x37: ModifierKey(flag: .maskCommand, deviceBit: 0x08, name: "왼쪽 ⌘"),
+        0x36: ModifierKey(flag: .maskCommand, deviceBit: 0x10, name: "오른쪽 ⌘"),
+        0x38: ModifierKey(flag: .maskShift, deviceBit: 0x02, name: "왼쪽 ⇧"),
+        0x3C: ModifierKey(flag: .maskShift, deviceBit: 0x04, name: "오른쪽 ⇧"),
+        0x3A: ModifierKey(flag: .maskAlternate, deviceBit: 0x20, name: "왼쪽 ⌥"),
+        0x3D: ModifierKey(flag: .maskAlternate, deviceBit: 0x40, name: "오른쪽 ⌥"),
+        0x3B: ModifierKey(flag: .maskControl, deviceBit: 0x01, name: "왼쪽 ⌃"),
+        0x3E: ModifierKey(flag: .maskControl, deviceBit: 0x2000, name: "오른쪽 ⌃"),
+    ]
+
+    var modifierKey: ModifierKey? { Self.modifierKeys[keyCode] }
+
+    /// One key event to post.
+    struct Event: Equatable, Sendable {
+        let keyCode: Int
+        let isDown: Bool
+        /// Modifier keys are posted as flagsChanged events, like a real keyboard.
+        let isFlagsChanged: Bool
+        let flags: CGEventFlags
+    }
+
+    func event(down: Bool) -> Event {
+        guard let modifierKey else {
+            return Event(keyCode: keyCode, isDown: down, isFlagsChanged: false, flags: flags)
+        }
+        var flags = flags
+        if down {
+            flags.insert(modifierKey.flag)
+            flags.insert(CGEventFlags(rawValue: modifierKey.deviceBit))
+        }
+        return Event(keyCode: keyCode, isDown: down, isFlagsChanged: true, flags: flags)
+    }
+
+    /// Events when the button goes down. A single tap leaves the key down until the button is released.
+    var pressEvents: [Event] {
+        tapCount == 1 ? [event(down: true)] : (0 ..< tapCount).flatMap { _ in [event(down: true), event(down: false)] }
+    }
+
+    /// Events when the button goes up.
+    var releaseEvents: [Event] {
+        tapCount == 1 ? [event(down: false)] : []
+    }
 }
 
 /// What one mouse button does. Buttons are numbered like `CGEvent`'s `mouseEventButtonNumber`

@@ -111,16 +111,35 @@ final class MouseEventTap {
     /// Nothing may stay pressed once the button can no longer be seen going up.
     func releaseKeys() {
         for stroke in heldKeys.values {
-            postKey(stroke, down: false)
+            post(stroke.releaseEvents)
         }
         heldKeys = [:]
     }
 
-    private func postKey(_ stroke: KeyStroke, down: Bool) {
-        let event = CGEvent(keyboardEventSource: keySource, virtualKey: CGKeyCode(stroke.keyCode), keyDown: down)
-        event?.flags = stroke.flags
+    /// Repeated taps are spaced like quick typing (each key held briefly), so apps that detect a double tap see
+    /// separate presses, as from a keyboard.
+    static let tapInterval: TimeInterval = 0.08
+    static let tapHold: TimeInterval = 0.02
+
+    private func post(_ events: [KeyStroke.Event]) {
+        for (index, spec) in events.enumerated() {
+            // Multi-tap: events come as down/up pairs.
+            let delay = events.count <= 1 ? 0 : Double(index / 2) * Self.tapInterval + (index % 2 == 1 ? Self.tapHold : 0)
+            if delay == 0 {
+                postNow(spec)
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.postNow(spec) }
+            }
+        }
+    }
+
+    private func postNow(_ spec: KeyStroke.Event) {
+        let event = CGEvent(keyboardEventSource: keySource, virtualKey: CGKeyCode(spec.keyCode), keyDown: spec.isDown)
+        if spec.isFlagsChanged { event?.type = .flagsChanged }
+        event?.flags = spec.flags
         event?.post(tap: .cghidEventTap)
     }
+
 
     /// Mutates `event` in place; returns false to swallow it.
     private func handle(_ type: CGEventType, _ event: CGEvent) -> Bool {
@@ -141,11 +160,11 @@ final class MouseEventTap {
             // Swallow the whole press/drag/release so apps don't also see Back/Forward.
             if binding.action == .keystroke, let stroke = binding.key {
                 if type == .otherMouseDown {
-                    heldKeys[button].map { postKey($0, down: false) }
+                    heldKeys[button].map { post($0.releaseEvents) }
                     heldKeys[button] = stroke
-                    postKey(stroke, down: true)
+                    post(stroke.pressEvents)
                 } else if type == .otherMouseUp, let held = heldKeys.removeValue(forKey: button) {
-                    postKey(held, down: false)
+                    post(held.releaseEvents)
                 }
             } else if type == .otherMouseDown {
                 let action = binding.action

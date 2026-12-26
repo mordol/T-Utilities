@@ -151,3 +151,30 @@ struct ButtonBindingTests {
         #expect(!fiveButtons.has(button: 5))
     }
 }
+
+struct KeyStrokeTapTests {
+    let rightOption = 0x3D
+
+    @Test func doubleTappedRightOptionIsTwoFlagsChangedPairs() {
+        let stroke = KeyStroke(keyCode: rightOption, modifiers: [], taps: 2)
+        let down = CGEventFlags.maskAlternate.union(CGEventFlags(rawValue: 0x40))
+        let tap = [
+            KeyStroke.Event(keyCode: rightOption, isDown: true, isFlagsChanged: true, flags: down),
+            KeyStroke.Event(keyCode: rightOption, isDown: false, isFlagsChanged: true, flags: []),
+        ]
+        #expect(stroke.pressEvents == tap + tap)
+        #expect(stroke.releaseEvents.isEmpty)
+    }
+
+    @Test func singleTapHoldsUntilRelease() {
+        let stroke = KeyStroke(keyCode: 0x21, modifiers: [.command])
+        #expect(stroke.pressEvents == [KeyStroke.Event(keyCode: 0x21, isDown: true, isFlagsChanged: false, flags: .maskCommand)])
+        #expect(stroke.releaseEvents == [KeyStroke.Event(keyCode: 0x21, isDown: false, isFlagsChanged: false, flags: .maskCommand)])
+    }
+
+    @Test func settingsFromBeforeTapsDecodeAsOneTap() throws {
+        let old = #"[{"button":5,"action":"keystroke","key":{"keyCode":33,"modifiers":1048576}}]"#
+        let bindings = try #require(ButtonBinding.decode(Data(old.utf8)))
+        #expect(bindings.first?.key?.tapCount == 1)
+    }
+}
