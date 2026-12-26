@@ -5,11 +5,13 @@ import TUCore
 // Button actions and scroll transforms adapted from LinearMouse (MIT, © LinearMouse)
 // https://github.com/linearmouse/linearmouse — DockKit notifications, reverse and linear scrolling.
 
-public enum MouseAction: String, CaseIterable, Identifiable, Sendable {
+public enum MouseAction: String, CaseIterable, Identifiable, Codable, Sendable {
     case passThrough
     case missionControl
     case showDesktop
     case appExpose
+    /// Presses the button's `KeyStroke` (`ButtonBinding.key`) while the button is held.
+    case keystroke
 
     public var id: String { rawValue }
 
@@ -19,13 +21,14 @@ public enum MouseAction: String, CaseIterable, Identifiable, Sendable {
         case .missionControl: "Mission Control"
         case .showDesktop: "바탕화면 보기"
         case .appExpose: "앱 윈도우"
+        case .keystroke: "키 입력…"
         }
     }
 
     /// Dock notifications used by LinearMouse's DockKit (private `CoreDockSendNotification`).
     private var dockNotification: String? {
         switch self {
-        case .passThrough: nil
+        case .passThrough, .keystroke: nil
         case .missionControl: "com.apple.expose.awake"
         case .showDesktop: "com.apple.showdesktop.awake"
         case .appExpose: "com.apple.expose.front.awake"
@@ -66,8 +69,19 @@ struct ScrollOptions: Equatable {
 /// One session event tap for side-button mappings and wheel transforms. Runs on the main run loop.
 @MainActor
 final class MouseEventTap {
-    var buttonActions: [Int: MouseAction] = [:]
+    /// Active bindings by button number. Changing them releases any key a button is still holding.
+    var buttonActions: [Int: ButtonBinding] = [:] {
+        didSet { if buttonActions != oldValue { releaseKeys() } }
+    }
     var scroll = ScrollOptions(reverse: false, lines: 0)
+    /// Set while Settings waits for "press the button to add": the next button press goes here instead.
+    var onLearn: (@MainActor (Int) -> Void)?
+
+    /// Keys pressed for buttons that are still down, released with the button (or when the tap goes away).
+    private var heldKeys: [Int: KeyStroke] = [:]
+    /// Buttons whose press was taken for learning; their drag/release are swallowed too.
+    private var learnedButtons: Set<Int> = []
+    private let keySource = CGEventSource(stateID: .hidSystemState)
 
     private lazy var tap = SupervisedEventTap(
         types: [.otherMouseDown, .otherMouseUp, .otherMouseDragged, .scrollWheel], probeType: .scrollWheel
@@ -83,11 +97,29 @@ final class MouseEventTap {
     /// Installs the tap when possible (fails without Accessibility) and removes it as soon as event access is
     /// lost (see `SupervisedEventTap`).
     func start() {
+        tap.onUninstall = { [weak self] in self?.releaseKeys() }
         tap.start()
     }
 
     func stop() {
         tap.stop()
+        releaseKeys()
+        learnedButtons = []
+        onLearn = nil
+    }
+
+    /// Nothing may stay pressed once the button can no longer be seen going up.
+    func releaseKeys() {
+        for stroke in heldKeys.values {
+            postKey(stroke, down: false)
+        }
+        heldKeys = [:]
+    }
+
+    private func postKey(_ stroke: KeyStroke, down: Bool) {
+        let event = CGEvent(keyboardEventSource: keySource, virtualKey: CGKeyCode(stroke.keyCode), keyDown: down)
+        event?.flags = stroke.flags
+        event?.post(tap: .cghidEventTap)
     }
 
     /// Mutates `event` in place; returns false to swallow it.
@@ -95,9 +127,28 @@ final class MouseEventTap {
         switch type {
         case .otherMouseDown, .otherMouseUp, .otherMouseDragged:
             let button = Int(event.getIntegerValueField(.mouseEventButtonNumber))
-            guard let action = buttonActions[button], action != .passThrough else { break }
-            // Fire on press; swallow the whole press/drag/release so apps don't also see Back/Forward.
-            if type == .otherMouseDown {
+            if type == .otherMouseDown, let onLearn {
+                self.onLearn = nil
+                learnedButtons.insert(button)
+                DispatchQueue.main.async { onLearn(button) }
+                return false
+            }
+            if learnedButtons.contains(button) {
+                if type == .otherMouseUp { learnedButtons.remove(button) }
+                return false
+            }
+            guard let binding = buttonActions[button] else { break }
+            // Swallow the whole press/drag/release so apps don't also see Back/Forward.
+            if binding.action == .keystroke, let stroke = binding.key {
+                if type == .otherMouseDown {
+                    heldKeys[button].map { postKey($0, down: false) }
+                    heldKeys[button] = stroke
+                    postKey(stroke, down: true)
+                } else if type == .otherMouseUp, let held = heldKeys.removeValue(forKey: button) {
+                    postKey(held, down: false)
+                }
+            } else if type == .otherMouseDown {
+                let action = binding.action
                 DispatchQueue.main.async { action.perform() }
             }
             return false

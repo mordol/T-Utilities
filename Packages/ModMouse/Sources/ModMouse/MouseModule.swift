@@ -1,4 +1,5 @@
 import AppKit
+import KeyboardShortcuts
 import SwiftUI
 import TUCore
 import TUUI
@@ -59,12 +60,17 @@ public final class MouseModule: TUModule {
     var acceleration: Double {
         didSet { settings.set(acceleration, for: "acceleration"); applyPointer() }
     }
-    var backButtonAction: MouseAction {
-        didSet { settings.set(backButtonAction.rawValue, for: "button3"); applyEventTapConfig() }
+    /// Side/extra button actions, in the order shown. Back and forward are always listed.
+    private(set) var buttonBindings: [ButtonBinding] {
+        didSet {
+            settings.set(ButtonBinding.encode(buttonBindings), for: "buttons")
+            applyEventTapConfig()
+        }
     }
-    var forwardButtonAction: MouseAction {
-        didSet { settings.set(forwardButtonAction.rawValue, for: "button4"); applyEventTapConfig() }
-    }
+    /// Connected mice and their declared button counts, for "does my mouse have this button".
+    private(set) var buttonSpecs: [MouseButtonSpec] = []
+    /// Waiting for the user to press the button to add.
+    private(set) var isLearningButton = false
     var reverseScroll: Bool {
         didSet { settings.set(reverseScroll, for: "reverseScroll"); applyEventTapConfig() }
     }
@@ -79,8 +85,11 @@ public final class MouseModule: TUModule {
         pointerEnabled = context.settings.value("pointerEnabled", default: true)
         speed = context.settings.value("speed", default: Self.defaultSpeed)
         acceleration = context.settings.value("acceleration", default: Self.defaultAcceleration)
-        backButtonAction = MouseAction(rawValue: context.settings.value("button3", default: "")) ?? .showDesktop
-        forwardButtonAction = MouseAction(rawValue: context.settings.value("button4", default: "")) ?? .missionControl
+        buttonBindings = ButtonBinding.decode(context.settings.value("buttons", default: Data?.none))
+            ?? ButtonBinding.legacy(
+                back: context.settings.value("button3", default: String?.none),
+                forward: context.settings.value("button4", default: String?.none)
+            )
         reverseScroll = context.settings.value("reverseScroll", default: false)
         scrollLines = context.settings.value("scrollLines", default: 0)
     }
@@ -91,6 +100,7 @@ public final class MouseModule: TUModule {
 
         applyEventTapConfig()
         installEventTap()
+        refreshButtonSpecs()
 
         isStarted = true
         if showBattery { startBattery() }
@@ -100,6 +110,7 @@ public final class MouseModule: TUModule {
         isStarted = false
         reapplyTask?.cancel()
         reapplyTask = nil
+        isLearningButton = false
         eventTap.stop()
         tapInstalled = false
         pointer.stopWatching()
@@ -135,6 +146,7 @@ public final class MouseModule: TUModule {
                 applyPointer()
                 if pointerDevices.allSatisfy(\.applied) { break }
             }
+            self?.refreshButtonSpecs()
             await self?.refreshBattery()
         }
     }
@@ -142,13 +154,67 @@ public final class MouseModule: TUModule {
     // MARK: - Event tap
 
     private func applyEventTapConfig() {
-        eventTap.buttonActions = [3: backButtonAction, 4: forwardButtonAction]
+        eventTap.buttonActions = ButtonBinding.activeActions(buttonBindings)
         eventTap.scroll = ScrollOptions(reverse: reverseScroll, lines: scrollLines)
     }
 
     private func installEventTap() {
         eventTap.onInstalledChange = { [weak self] in self?.tapInstalled = $0 }
         eventTap.start()
+    }
+
+    // MARK: - Buttons
+
+    func refreshButtonSpecs() {
+        buttonSpecs = MouseButtonSpec.connected()
+    }
+
+    /// Mice that declare `button`; empty when none of the connected ones do (or none was found).
+    func mice(with button: Int) -> [MouseButtonSpec] {
+        buttonSpecs.filter { $0.has(button: button) }
+    }
+
+    /// Buttons the connected mice declare that are not listed yet.
+    var addableButtons: [Int] {
+        let highest = buttonSpecs.map(\.buttonCount).max() ?? 0
+        let listed = Set(buttonBindings.map(\.button))
+        return (ButtonBinding.lowestBindable ..< max(highest, ButtonBinding.lowestBindable)).filter { !listed.contains($0) }
+    }
+
+    func setAction(_ action: MouseAction, for button: Int) {
+        guard let index = buttonBindings.firstIndex(where: { $0.button == button }) else { return }
+        buttonBindings[index].action = action
+    }
+
+    func setKey(_ key: KeyStroke?, for button: Int) {
+        guard let index = buttonBindings.firstIndex(where: { $0.button == button }) else { return }
+        buttonBindings[index].key = key
+    }
+
+    func addButton(_ button: Int) {
+        guard button >= ButtonBinding.lowestBindable, !buttonBindings.contains(where: { $0.button == button }) else { return }
+        buttonBindings.append(ButtonBinding(button: button, action: .keystroke))
+    }
+
+    func removeButton(_ button: Int) {
+        guard button != ButtonBinding.back, button != ButtonBinding.forward else { return }
+        buttonBindings.removeAll { $0.button == button }
+    }
+
+    /// The next extra-button press (through the event tap) adds that button.
+    func learnButton() {
+        guard tapInstalled else { return }
+        isLearningButton = true
+        eventTap.onLearn = { [weak self] button in
+            guard let self, isLearningButton else { return }
+            isLearningButton = false
+            addButton(button)
+        }
+    }
+
+    func cancelLearning() {
+        isLearningButton = false
+        eventTap.onLearn = nil
     }
 
     // MARK: - Battery
@@ -284,14 +350,7 @@ private struct MouseSettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
 
-            Section("측면 버튼") {
-                Picker("뒤로 버튼 (3)", selection: $module.backButtonAction) {
-                    ForEach(MouseAction.allCases) { Text($0.title).tag($0) }
-                }
-                Picker("앞으로 버튼 (4)", selection: $module.forwardButtonAction) {
-                    ForEach(MouseAction.allCases) { Text($0.title).tag($0) }
-                }
-            }
+            ButtonsSection(module: module)
 
             Section {
                 Toggle("스크롤 방향 반전", isOn: $module.reverseScroll)
@@ -354,5 +413,161 @@ private struct PointerDevicesRow: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - Buttons UI
+
+private struct ButtonsSection: View {
+    let module: MouseModule
+
+    var body: some View {
+        Section {
+            ForEach(module.buttonBindings) { binding in
+                ButtonBindingRow(module: module, binding: binding)
+            }
+            HStack {
+                if module.isLearningButton {
+                    Label("추가할 마우스 버튼을 누르세요", systemImage: "computermouse")
+                        .foregroundStyle(.blue)
+                    Spacer()
+                    Button("취소", action: module.cancelLearning)
+                } else {
+                    Menu("버튼 추가") {
+                        Button("마우스 버튼을 눌러서 추가…", action: module.learnButton)
+                            .disabled(!module.tapInstalled)
+                        let addable = module.addableButtons
+                        if !addable.isEmpty {
+                            Divider()
+                            ForEach(addable, id: \.self) { button in
+                                Button(ButtonBinding.title(of: button)) { module.addButton(button) }
+                            }
+                        }
+                    }
+                    .fixedSize()
+                    Spacer()
+                    Button("마우스 다시 확인", action: module.refreshButtonSpecs)
+                }
+            }
+        } header: {
+            Text("측면 버튼")
+        } footer: {
+            VStack(alignment: .leading, spacing: 4) {
+                SpecSummary(specs: module.buttonSpecs)
+                Text("키 입력은 버튼을 누르는 동안 그 키를 누르고 있습니다. 버튼 지원 여부는 마우스가 알려 준 버튼 개수로 판단합니다. USB 수신기(Logitech 등)는 연결된 마우스와 관계없이 16개로 알려 주므로, 확실하지 않으면 \"눌러서 추가\"로 확인하세요.")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct SpecSummary: View {
+    let specs: [MouseButtonSpec]
+
+    var body: some View {
+        if specs.isEmpty {
+            Text("연결된 외장 마우스를 찾지 못했습니다.")
+        } else {
+            Text(specs.map { "\($0.name): 버튼 \($0.buttonCount)개" }.joined(separator: " · "))
+        }
+    }
+}
+
+private struct ButtonBindingRow: View {
+    let module: MouseModule
+    let binding: ButtonBinding
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(ButtonBinding.title(of: binding.button))
+                    support
+                }
+                Spacer()
+                Picker("동작", selection: Binding(
+                    get: { binding.action },
+                    set: { module.setAction($0, for: binding.button) }
+                )) {
+                    ForEach(MouseAction.allCases) { Text($0.title).tag($0) }
+                }
+                .labelsHidden()
+                .fixedSize()
+                if binding.button != ButtonBinding.back, binding.button != ButtonBinding.forward {
+                    Button { module.removeButton(binding.button) } label: { Image(systemName: "minus.circle") }
+                        .buttonStyle(.borderless)
+                        .help("목록에서 지우기")
+                }
+            }
+            if binding.action == .keystroke {
+                KeyRecorder(key: binding.key) { module.setKey($0, for: binding.button) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var support: some View {
+        if !module.buttonSpecs.isEmpty {
+            let mice = module.mice(with: binding.button)
+            if mice.isEmpty {
+                Label("연결된 마우스에 없는 버튼", systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.orange)
+            } else {
+                Text("지원: " + mice.map(\.name).joined(separator: ", "))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+/// Click, then press a key combination (Esc cancels). Captured with a local monitor while recording only.
+private struct KeyRecorder: View {
+    let key: KeyStroke?
+    let onChange: (KeyStroke?) -> Void
+    @State private var monitor: Any?
+
+    var body: some View {
+        HStack {
+            Text("보낼 키").foregroundStyle(.secondary)
+            Spacer()
+            Button(monitor != nil ? "키를 누르세요… (Esc 취소)" : (key.map(Self.describe) ?? "녹화하려면 클릭")) {
+                monitor == nil ? startRecording() : stopRecording()
+            }
+            .monospacedDigit()
+            if key != nil, monitor == nil {
+                Button { onChange(nil) } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                    .help("키 지우기")
+            }
+        }
+        .onDisappear(perform: stopRecording)
+    }
+
+    private func startRecording() {
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let modifiers = event.modifierFlags.intersection(KeyStroke.modifierMask)
+            if event.keyCode == 0x35, modifiers.isEmpty {
+                stopRecording()
+            } else {
+                onChange(KeyStroke(keyCode: Int(event.keyCode), modifiers: modifiers))
+                stopRecording()
+            }
+            return nil
+        }
+    }
+
+    private func stopRecording() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+    }
+
+    static func describe(_ key: KeyStroke) -> String {
+        let shortcut = KeyboardShortcuts.Shortcut(
+            KeyboardShortcuts.Key(rawValue: key.keyCode),
+            modifiers: NSEvent.ModifierFlags(rawValue: key.modifiers)
+        )
+        return shortcut.description
     }
 }

@@ -10,9 +10,10 @@ let package = Package(
     dependencies: [
         .package(path: "../TUCore"),
         .package(path: "../TUUI"),
+        .package(url: "https://github.com/sindresorhus/KeyboardShortcuts", from: "3.1.0"),
     ],
     targets: [
-        .target(name: "ModMouse", dependencies: ["TUCore", "TUUI"]),
+        .target(name: "ModMouse", dependencies: ["TUCore", "TUUI", "KeyboardShortcuts"]),
         .testTarget(name: "ModMouseTests", dependencies: ["ModMouse"]),
     ]
 )

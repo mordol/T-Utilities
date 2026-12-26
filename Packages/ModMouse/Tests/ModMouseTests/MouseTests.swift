@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import Testing
 import TUCore
 @testable import ModMouse
@@ -106,5 +106,48 @@ struct BatteryToggleTests {
         module.showBattery = false
         module.showBattery = true
         #expect(!module.isBatteryMonitoring)
+    }
+}
+
+struct ButtonBindingTests {
+    @Test func legacySettingsKeepBackAndForward() {
+        let bindings = ButtonBinding.legacy(back: "appExpose", forward: nil)
+        #expect(bindings == [
+            ButtonBinding(button: 3, action: .appExpose),
+            ButtonBinding(button: 4, action: .missionControl),
+        ])
+        #expect(ButtonBinding.legacy(back: "bogus", forward: "passThrough").map(\.action) == [.showDesktop, .passThrough])
+    }
+
+    @Test func bindingsRoundTrip() {
+        let bindings = [
+            ButtonBinding(button: 3, action: .passThrough),
+            ButtonBinding(button: 5, action: .keystroke, key: KeyStroke(keyCode: 0x21, modifiers: [.command, .function])),
+        ]
+        #expect(ButtonBinding.decode(ButtonBinding.encode(bindings)) == bindings)
+        // Fn is not a modifier a key press can carry here.
+        #expect(bindings[1].key?.modifiers == NSEvent.ModifierFlags.command.rawValue)
+        #expect(ButtonBinding.decode(Data("junk".utf8)) == nil)
+    }
+
+    @Test func onlyBindingsThatDoSomethingReachTheTap() {
+        let active = ButtonBinding.activeActions([
+            ButtonBinding(button: 3, action: .passThrough),
+            ButtonBinding(button: 4, action: .missionControl),
+            ButtonBinding(button: 5, action: .keystroke),
+            ButtonBinding(button: 6, action: .keystroke, key: KeyStroke(keyCode: 0x7A, modifiers: [])),
+        ])
+        #expect(active.keys.sorted() == [4, 6])
+    }
+
+    @Test func keyStrokeFlagsMatchCGEventFlags() {
+        let stroke = KeyStroke(keyCode: 0x21, modifiers: [.command, .shift])
+        #expect(stroke.flags == [.maskCommand, .maskShift])
+    }
+
+    @Test func specCountsHIDUsagesFromOne() {
+        let fiveButtons = MouseButtonSpec(id: "a", name: "G304", buttonCount: 5)
+        #expect(fiveButtons.has(button: 4))
+        #expect(!fiveButtons.has(button: 5))
     }
 }
