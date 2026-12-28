@@ -76,8 +76,8 @@ targets:
       path: App/Resources/Info.plist
       properties:
         CFBundleDisplayName: T-Utilities
-        CFBundleShortVersionString: "0.1.22"
-        CFBundleVersion: "23"
+        CFBundleShortVersionString: "0.1.23"
+        CFBundleVersion: "24"
         LSUIElement: true
         LSMinimumSystemVersion: "26.0"
         NSHumanReadableCopyright: "© 2026 Taegyu"
