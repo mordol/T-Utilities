@@ -4,12 +4,14 @@ import Foundation
 import TUCore
 
 /// Watches key releases and reports the ones in `keyCodes` (virtual key codes). Acting on release lets the app
-/// handle the press first, as Karabiner's `to_after_key_up` does. Keys are passed on unchanged.
+/// handle the press first, as Karabiner's `to_after_key_up` does. The same tap rewrites key-modifier combos
+/// (`remapper`); one tap serves both so a release is always seen before it is rewritten.
 @MainActor
 final class KeyReleaseWatcher {
     private var tap: SupervisedEventTap?
     private let onRelease: @MainActor (Int64) -> Void
     var keyCodes: Set<Int64> = []
+    var remapper = ComboRemapper()
 
     var isWatching: Bool { tap != nil }
 
@@ -19,15 +21,22 @@ final class KeyReleaseWatcher {
 
     func start() {
         guard tap == nil else { return }
-        let tap = SupervisedEventTap(types: [.keyUp], probeType: .keyUp) { [weak self] type, event in
+        let tap = SupervisedEventTap(types: [.keyDown, .keyUp], probeType: .keyUp) { [weak self] type, event in
+            // Our own replacement coming back through the tap: already handled.
+            guard let self, !ComboRemapper.isReplacement(event) else { return false }
             let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-            guard type == .keyUp, let self, keyCodes.contains(keyCode) else { return false }
-            // Act after the tap returns: switching input sources or launching pmset can stall input.
-            Task { @MainActor [weak self] in
-                guard let self, isWatching else { return }
-                onRelease(keyCode)
+            let isDown = type == .keyDown
+            if !isDown, keyCodes.contains(keyCode) {
+                // Act after the tap returns: switching input sources or launching pmset can stall input.
+                Task { @MainActor [weak self] in
+                    guard let self, isWatching else { return }
+                    onRelease(keyCode)
+                }
             }
-            return false
+            guard let target = remapper.remap(keyCode: keyCode, flags: event.flags, isDown: isDown),
+                  let replacement = ComboRemapper.replacement(for: event, to: target) else { return false }
+            replacement.post(tap: .cghidEventTap)
+            return true
         }
         self.tap = tap
         tap.start()

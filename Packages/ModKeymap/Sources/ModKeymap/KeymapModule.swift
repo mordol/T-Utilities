@@ -61,13 +61,20 @@ public final class KeymapModule: TUModule {
         }
     }
 
+    /// Key-with-modifier remaps (⌃H → Backspace, ⌥J → ⌘←). They need an event tap, so they apply to every keyboard.
+    private(set) var combos: [ComboRule]
+
     /// Key-release actions need an event tap, and so Accessibility.
     var usesKeyRelease: Bool { escapeToASCII || displaySleepKey != nil }
+
+    var usesCombos: Bool { combos.contains(where: \.isActive) }
+
+    var needsEventTap: Bool { usesKeyRelease || usesCombos }
 
     var isWatchingKeys: Bool { keyWatcher?.isWatching == true }
 
     public var status: ModuleStatus {
-        usesKeyRelease && !Permission.accessibility.isGranted ? .needsPermission(.accessibility) : .running
+        needsEventTap && !Permission.accessibility.isGranted ? .needsPermission(.accessibility) : .running
     }
 
     public convenience init(context: ModuleContext) {
@@ -85,6 +92,8 @@ public final class KeymapModule: TUModule {
         self.makeBackend = makeBackend
         self.actions = actions
         keymap = Keymap.decoded(context.settings.value("keymap", default: Data?.none))
+        combos = context.settings.value("combos", default: Data?.none)
+            .flatMap { try? JSONDecoder().decode([ComboRule].self, from: $0) } ?? []
         escapeToASCII = context.settings.value("escapeToASCII", default: false)
         displaySleepKey = context.settings.value("displaySleepKey", default: String?.none)
             .flatMap(KeyCode.named)
@@ -141,11 +150,17 @@ public final class KeymapModule: TUModule {
         apply()
     }
 
+    func setCombos(_ rules: [ComboRule]) {
+        combos = rules
+        settings.set(try? JSONEncoder().encode(rules), for: "combos")
+        updateKeyWatcher()
+    }
+
     // MARK: - Applying
 
-    /// Runs the key-release watcher only while the module is started and a key-release action is on.
+    /// Runs the event tap only while the module is started and a key-release action or combo rule is on.
     private func updateKeyWatcher() {
-        guard usesKeyRelease, backend != nil else {
+        guard needsEventTap, backend != nil else {
             keyWatcher?.stop()
             keyWatcher = nil
             return
@@ -159,6 +174,7 @@ public final class KeymapModule: TUModule {
         if escapeToASCII { keyCodes.insert(ReleaseKey.escapeKeyCode) }
         if let code = displaySleepKey?.virtualKeyCode { keyCodes.insert(code) }
         keyWatcher?.keyCodes = keyCodes
+        keyWatcher?.remapper = ComboRemapper(rules: combos)
     }
 
     func keyReleased(_ keyCode: Int64) {
@@ -247,11 +263,11 @@ private struct KeymapSettingsView: View {
                         Text(key.name).tag(KeyCode?.some(key))
                     }
                 }
-                if module.usesKeyRelease && !accessibilityGranted {
+                if module.needsEventTap && !accessibilityGranted {
                     LabeledContent {
                         Button("허용하기…") { Permission.accessibility.request() }
                     } label: {
-                        Label("키 감지에는 손쉬운 사용 권한이 필요합니다", systemImage: "exclamationmark.triangle.fill")
+                        Label("키 감지와 조합 매핑에는 손쉬운 사용 권한이 필요합니다", systemImage: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
                     }
                 }
@@ -293,6 +309,29 @@ private struct KeymapSettingsView: View {
                     Label("항목 추가", systemImage: "plus.circle.fill")
                 }
                 .buttonStyle(.borderless)
+            }
+            Section {
+                ForEach(Array(module.combos.enumerated()), id: \.offset) { index, rule in
+                    ComboRuleRow(rule: rule) { updated in
+                        var list = module.combos
+                        if let updated { list[index] = updated } else { list.remove(at: index) }
+                        module.setCombos(list)
+                        if list.contains(where: \.isActive) && !accessibilityGranted { Permission.accessibility.request() }
+                    }
+                }
+                Button {
+                    let chord = KeyChord(key: KeyCode.releaseKeys[0], modifiers: [.control])
+                    module.setCombos(module.combos + [ComboRule(from: chord, to: chord)])
+                } label: {
+                    Label("조합 추가", systemImage: "plus.circle.fill")
+                }
+                .buttonStyle(.borderless)
+            } header: {
+                Text("키 조합 매핑")
+            } footer: {
+                Text("⇧⌃⌥⌘ 조합을 다른 키나 조합으로 바꿉니다. 예: ⌃H → delete_or_backspace, ⌥J → ⌘←. 이벤트 탭으로 처리하므로 손쉬운 사용 권한이 필요하고 모든 키보드에 적용됩니다. 위 키 매핑이 먼저 적용된 뒤의 키를 기준으로 하며(예: caps_lock을 f18로 바꾸고 f18을 조합으로 지정), 지정한 수정키가 정확히 눌렸을 때만 동작합니다. 같은 조합이 두 번 있으면 위쪽 규칙이 우선하고, 왼쪽/오른쪽 수정키는 구분하지 않습니다.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -337,5 +376,47 @@ private struct RuleRow: View {
             ForEach(KeyCode.all, id: \.self) { Text($0.name).tag($0) }
         }
         .labelsHidden()
+    }
+}
+
+private struct ComboRuleRow: View {
+    let rule: ComboRule
+    /// `nil` deletes the rule.
+    let onChange: @MainActor (ComboRule?) -> Void
+
+    var body: some View {
+        HStack {
+            chordPicker(rule.from) { onChange(ComboRule(from: $0, to: rule.to)) }
+            Image(systemName: "arrow.right").foregroundStyle(.secondary)
+            chordPicker(rule.to) { onChange(ComboRule(from: rule.from, to: $0)) }
+            Button(role: .destructive) { onChange(nil) } label: { Image(systemName: "trash") }
+                .buttonStyle(.borderless)
+                .help("삭제")
+        }
+    }
+
+    private func chordPicker(_ chord: KeyChord, set: @escaping @MainActor (KeyChord) -> Void) -> some View {
+        HStack(spacing: 2) {
+            ForEach(ComboModifiers.all, id: \.symbol) { entry in
+                Toggle(entry.symbol, isOn: Binding(
+                    get: { chord.modifiers.contains(entry.modifier) },
+                    set: { on in
+                        var updated = chord
+                        if on { updated.modifiers.insert(entry.modifier) } else { updated.modifiers.remove(entry.modifier) }
+                        set(updated)
+                    }
+                ))
+                .toggleStyle(.button)
+                .controlSize(.small)
+            }
+            Picker("", selection: Binding(get: { chord.key }, set: { key in
+                var updated = chord
+                updated.key = key
+                set(updated)
+            })) {
+                ForEach(KeyCode.releaseKeys, id: \.self) { Text($0.name).tag($0) }
+            }
+            .labelsHidden()
+        }
     }
 }
