@@ -16,6 +16,8 @@ public final class EmbeddedHost {
     nonisolated static let upstreamVersion = "2.5.1"
     public nonisolated static let defaultPort = TSAccess.localPort
 
+    public static var icon: NSImage? { Bundle.module.url(forResource: "web/icon", withExtension: "svg").flatMap(NSImage.init) }
+
     public private(set) var state = State.stopped
     /// `https://<this Mac>.ts.net:7443`, once Tailscale Serve forwards to the host.
     public private(set) var tailnetURL: URL?

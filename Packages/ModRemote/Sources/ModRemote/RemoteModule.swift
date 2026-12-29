@@ -8,7 +8,7 @@ import TUUI
 // Host and web viewer are TailRemote (AGPL-3.0, © Lewis Orton) — https://github.com/lewisorton/tailremote
 
 /// Remote control of this Mac from any browser. The vendored TailRemote host streams the screen over WebRTC while
-/// "원격 접속 허용" is on; other desktops on the tailnet that run it open in a browser window.
+/// "원격 접속 허용" is on; other desktops on the tailnet that run it open in a `ViewerWindow`.
 /// Tailscale is the security boundary; access from a LAN is a separate switch with an access code.
 @MainActor
 @Observable
@@ -29,6 +29,14 @@ public final class RemoteModule: TUModule {
     @ObservationIgnored private let popover: PopoverControl
     @ObservationIgnored private let log: ModuleLog
     @ObservationIgnored private var isStarted = false
+    @ObservationIgnored private var viewerWindows: [URL: ViewerWindow] = [:] {
+        didSet {
+            // In the Dock and ⌘Tab like any app, but only while a remote window is open.
+            guard viewerWindows.isEmpty != oldValue.isEmpty else { return }
+            NSApp.setActivationPolicy(viewerWindows.isEmpty ? .accessory : .regular)
+            NSApp.applicationIconImage = viewerWindows.isEmpty ? nil : EmbeddedHost.icon
+        }
+    }
     let host = EmbeddedHost()
     private(set) var desktops: [RemoteDesktop] = []
     private(set) var discoveryError: String?
@@ -50,6 +58,9 @@ public final class RemoteModule: TUModule {
             host.setAllowsDirect(allowsDirect)
         }
     }
+    var savedAddresses: [SavedAddress] {
+        didSet { settings.set(try? JSONEncoder().encode(savedAddresses), for: "savedAddresses") }
+    }
     var isExpanded: Bool {
         didSet {
             settings.set(isExpanded, for: "expanded")
@@ -63,6 +74,9 @@ public final class RemoteModule: TUModule {
         log = context.log
         isListening = context.settings.value("listening", default: false)
         allowsDirect = context.settings.value("allowsDirect", default: false)
+        savedAddresses = (try? JSONDecoder().decode(
+            [SavedAddress].self, from: context.settings.value("savedAddresses", default: Data())
+        )) ?? []
         isExpanded = context.settings.value("expanded", default: false)
     }
 
@@ -76,6 +90,7 @@ public final class RemoteModule: TUModule {
 
     public func stop() async {
         isStarted = false
+        for viewer in viewerWindows.values { viewer.close() }
         await hostUpdate?.value  // A stop already in progress must finish before the app may quit.
         await host.stop()
         desktops = []
@@ -142,9 +157,31 @@ public final class RemoteModule: TUModule {
         }
     }
 
-    func connect(to desktop: RemoteDesktop) {
+    /// Desktops found on the tailnet, without those already saved.
+    var otherDesktops: [RemoteDesktop] {
+        let saved = Set(savedAddresses.compactMap { $0.url?.host()?.lowercased() })
+        return desktops.filter { desktop in
+            guard let host = desktop.url?.host()?.lowercased() else { return true }
+            return !saved.contains(host)
+        }
+    }
+
+    /// Adds the address, or replaces the one with the same id.
+    func save(_ address: SavedAddress) {
+        if let index = savedAddresses.firstIndex(where: { $0.id == address.id }) {
+            savedAddresses[index] = address
+        } else {
+            savedAddresses.append(address)
+        }
+    }
+
+    func connect(to url: URL?, name: String) {
         popover.close()
-        desktop.open()
+        guard let url else { return }
+        let viewer = viewerWindows[url] ?? ViewerWindow(name: name, url: url)
+        viewer.onClose = { [weak self] in self?.viewerWindows[url] = nil }
+        viewerWindows[url] = viewer
+        viewer.show()
     }
 
     // MARK: - TUModule
@@ -228,37 +265,44 @@ private struct RemoteDesktopList: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 4)
             }
-            if module.desktops.isEmpty {
+            if module.desktops.isEmpty, module.savedAddresses.isEmpty {
                 Text(module.isRefreshing ? "컴퓨터를 찾는 중…" : emptyMessage)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
             }
-            ForEach(module.desktops) { desktop in
-                Button { module.connect(to: desktop) } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "desktopcomputer")
-                            .frame(width: 18)
-                            .foregroundStyle(.secondary)
-                        Text(desktop.name).lineLimit(1)
-                        Spacer(minLength: 8)
-                        if !desktop.isOnline {
-                            Text("오프라인").font(.caption).foregroundStyle(.tertiary)
-                        }
-                    }
-                    .opacity(desktop.isOnline ? 1 : 0.5)
-                    .padding(.leading, 30)
-                    .padding(.trailing, 12)
-                    .padding(.vertical, 5)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(!desktop.isOnline)
-                .help("브라우저에서 \(desktop.name) 화면 열기")
+            ForEach(module.savedAddresses) { address in
+                row(address.displayName, symbol: "bookmark", isOnline: true, url: address.url)
+            }
+            ForEach(module.otherDesktops) { desktop in
+                row(desktop.name, symbol: "desktopcomputer", isOnline: desktop.isOnline, url: desktop.url)
             }
         }
         .padding(.bottom, 4)
+    }
+
+    private func row(_ name: String, symbol: String, isOnline: Bool, url: URL?) -> some View {
+        Button { module.connect(to: url, name: name) } label: {
+            HStack(spacing: 8) {
+                Image(systemName: symbol)
+                    .frame(width: 18)
+                    .foregroundStyle(.secondary)
+                Text(name).lineLimit(1)
+                Spacer(minLength: 8)
+                if !isOnline {
+                    Text("오프라인").font(.caption).foregroundStyle(.tertiary)
+                }
+            }
+            .opacity(isOnline ? 1 : 0.5)
+            .padding(.leading, 30)
+            .padding(.trailing, 12)
+            .padding(.vertical, 5)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!isOnline)
+        .help("\(name) 화면 열기")
     }
 
     private var emptyMessage: String {
@@ -274,6 +318,8 @@ private struct RemoteSettingsView: View {
 
     var body: some View {
         Form {
+            SavedAddressSection(module: module)
+
             Section {
                 Toggle("이 Mac에 원격 접속 허용", isOn: $module.isListening)
                 LabeledContent("상태") { hostState }
@@ -287,7 +333,7 @@ private struct RemoteSettingsView: View {
                 }
                 FirewallRow(state: module.firewall)
                 PermissionRow(permission: .screenRecording, purpose: "화면 보내기")
-                PermissionRow(permission: .accessibility, purpose: "마우스·키보드 받기")
+                PermissionRow(permission: .accessibility, purpose: "마우스·키보드 받기, 시스템 단축키 보내기")
             } header: {
                 Text("호스트 (이 Mac)")
             } footer: {
@@ -323,7 +369,7 @@ private struct RemoteSettingsView: View {
             Section {
                 Link("TailRemote (AGPL-3.0, © Lewis Orton)", destination: URL(string: "https://github.com/lewisorton/tailremote")!)
             } footer: {
-                caption("다른 컴퓨터에 접속할 때는 팝오버 목록에서 고르면 브라우저에 화면이 열립니다. 상대 컴퓨터에는 T-Utilities 새 버전이나 TailRemote가 필요합니다.")
+                caption("다른 컴퓨터에 접속할 때는 팝오버 목록에서 고르면 창에 화면이 열립니다. 창이 활성화된 동안 ⌘Tab, ⌘Space 같은 시스템 단축키도 상대 컴퓨터로 갑니다(⌥⌘Esc 제외). 이 Mac으로 돌아오려면 다른 창을 클릭하세요. 상대 컴퓨터에는 T-Utilities 새 버전이나 TailRemote가 필요합니다.")
             }
         }
         .formStyle(.grouped)
