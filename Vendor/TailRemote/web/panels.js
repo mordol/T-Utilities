@@ -392,7 +392,7 @@ export function installPanels({
     }
     // T-Utilities addition: AGPL-3.0 section 13 source offer to remote users.
     const source = el('a', 'T-Utilities · TailRemote source (AGPL-3.0)', 'sub');
-    source.href = 'https://github.com/gyuha/T-Utilities';
+    source.href = 'https://github.com/mordol/T-Utilities';
     source.target = '_blank';
     source.rel = 'noopener';
     content.append(el('div', null, 'panelDivider'), source);

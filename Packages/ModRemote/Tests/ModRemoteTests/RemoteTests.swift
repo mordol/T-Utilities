@@ -1,3 +1,4 @@
+import CoreImage
 import Darwin
 import Foundation
 import Testing
@@ -42,7 +43,7 @@ struct EmbeddedHostTests {
         #expect(device.status == 200)
         #expect(device.body.contains("tailremote"))
         #expect(try await get("/", key: key).body.contains("<title>TailRemote</title>"))
-        #expect(try await get("/panels.js", key: key).body.contains("github.com/gyuha/T-Utilities"))
+        #expect(try await get("/panels.js", key: key).body.contains("github.com/mordol/T-Utilities"))
 
         await host.stop()
         #expect(host.state == .stopped)
@@ -82,6 +83,17 @@ struct EmbeddedHostTests {
         }
         try await Task.sleep(for: .milliseconds(200))
         #expect(released == nil)
+    }
+}
+
+struct QRCodeTests {
+    @Test func decodesToTheLink() throws {
+        let link = "https://my-mac.tail1234.ts.net:7443"
+        let code = CIImage(cgImage: try #require(QRCode.image(for: link)))
+            .samplingNearest().transformed(by: .init(scaleX: 8, y: 8))
+        let detector = try #require(CIDetector(ofType: CIDetectorTypeQRCode, context: nil))
+        let found = detector.features(in: code).compactMap { ($0 as? CIQRCodeFeature)?.messageString }
+        #expect(found == [link])
     }
 }
 

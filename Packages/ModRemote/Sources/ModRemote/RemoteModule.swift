@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage.CIFilterBuiltins
 import SwiftUI
 import TailRemoteHost
 import TUCore
@@ -297,6 +298,7 @@ private struct RemoteSettingsView: View {
                 Section("Tailscale 주소") {
                     if let url = module.host.tailnetURL {
                         LinkRow(link: url.absoluteString)
+                        QRCodeRow(link: url.absoluteString)
                     } else {
                         Text(module.host.tailnetError ?? "연결 중…").foregroundStyle(.secondary)
                     }
@@ -365,6 +367,34 @@ private struct LinkRow: View {
                 NSPasteboard.general.setString(link, forType: .string)
             }
         }
+    }
+}
+
+private struct QRCodeRow: View {
+    let link: String
+
+    var body: some View {
+        LabeledContent("휴대폰이나 태블릿의 카메라로 찍으면 열립니다. 그 기기도 같은 Tailscale 네트워크에 연결되어 있어야 합니다.") {
+            if let image = QRCode.image(for: link) {
+                Image(image, scale: 1, label: Text("Tailscale 주소 QR 코드"))
+                    .interpolation(.none)
+                    .resizable()
+                    .frame(width: 120, height: 120)
+                    .padding(10)
+                    .background(.white, in: .rect(cornerRadius: 8))  // Scanners need a light margin, also in dark mode.
+            }
+        }
+    }
+}
+
+enum QRCode {
+    /// One pixel per module; scale it up without interpolation.
+    static func image(for text: String) -> CGImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(text.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage else { return nil }
+        return CIContext().createCGImage(output, from: output.extent)
     }
 }
 

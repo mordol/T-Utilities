@@ -1,7 +1,7 @@
 # Third-Party Notices
 
 T-Utilities' own code is MIT (see LICENSE). It includes code from the following projects. Because it embeds
-TailRemote, the app as a whole is distributed under AGPL-3.0; its source is https://github.com/gyuha/T-Utilities.
+TailRemote, the app as a whole is distributed under AGPL-3.0; its source is https://github.com/mordol/T-Utilities.
 
 ## CopyNinja — `Packages/ModClipboard`
 
