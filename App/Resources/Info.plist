@@ -24,7 +24,11 @@
 	<string>26.0</string>
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Remote에서 소리를 켜면 이 Mac의 소리를 접속한 기기로 보냅니다.</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>© 2026 Taegyu</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Remote가 같은 네트워크의 기기에서 이 Mac에 접속할 수 있게 합니다.</string>
 </dict>
 </plist>

@@ -23,7 +23,7 @@ CopyNinja의 클립보드 기능을 출발점으로, 개별 앱으로 쓰던 유
 - **macOS 26 이상**, Apple Silicon만 지원.
 
 **라이선스**
-- 원본은 모두 MIT임. 복사한 코드는 저작권 고지를 유지하고 `THIRD_PARTY_NOTICES.md`에 모음.
+- 원본은 TailRemote(AGPL-3.0)를 빼고 모두 MIT임. TailRemote를 내장하므로 배포하는 앱 전체에는 AGPL-3.0이 적용됨. 복사한 코드는 저작권 고지를 유지하고 `THIRD_PARTY_NOTICES.md`에 모음.
 - WhatCable의 EDID 파서는 v4l-utils의 edid-decode에서 가져온 코드라 별도 고지가 필요함.
 - 참고 목적의 Paseo는 Apache-2.0이며, 코드는 복사하지 않음.
 

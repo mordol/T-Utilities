@@ -55,6 +55,7 @@ T-Utilities는 여러 유틸리티를 한 앱에 담지만, **각 모듈은 혼�
 | `ModAwake/LidSleepGuard.swift` `ClamshellMarker` | R6 | 뚜껑 닫힘 방지 중 앱이 죽었을 때 다음 실행에서 복구하기 위한 표시. 모듈 상태와 무관하게 읽혀야 하고, 기존 사용자 기기에 이미 저장된 키라 옮기면 복구가 한 번 누락될 수 있다. |
 | `ModClipboard/Views/ClipboardSectionView.swift` | R6 | 셸이 소유한 `PopoverSize.listHeightKey`를 읽기만 한다(팝오버 세로 크기 조절의 유일한 사용처). |
 | `ModWindows/WindowsModule.swift` `SystemTopEdgeFill` | R6, R9 | macOS "메뉴 막대로 드래그하여 화면 채우기" 설정을 사용자가 설정 화면에서 직접 켜고 끄는 대리 토글. 모듈을 꺼도 되돌리지 않는다. |
+| `Vendor/TailRemote` (정적 캐시, `Application Support/T-Utilities/Remote/settings.json`) | R4, R6 | 업스트림과 맞추려고 거의 수정하지 않는 vendored 코드. 설정(접속 코드, 기기 id, 가상 디스플레이)은 자체 파일에 저장한다. 정적 캐시는 모듈이나 자원을 잡지 않으며, 자원은 `EmbeddedHost.stop()`이 모두 해제한다. |
 | `Vendor/WhatCable` (`DarwinSnapshotProvider`의 static watcher) | R3, R4 | 수정하지 않는 vendored 코드. Cable을 꺼도 IOKit watcher가 앱 종료까지 남는다(알려진 한계). |
 
 ## 5. 새 모듈 추가 절차
