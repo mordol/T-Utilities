@@ -37,6 +37,7 @@ public final class RemoteModule: TUModule {
             NSApp.applicationIconImage = viewerWindows.isEmpty ? nil : EmbeddedHost.icon
         }
     }
+    @ObservationIgnored private let codes = Keychain(service: "com.taegyu.tutilities.remote")
     let host = EmbeddedHost()
     private(set) var desktops: [RemoteDesktop] = []
     private(set) var discoveryError: String?
@@ -85,6 +86,7 @@ public final class RemoteModule: TUModule {
             URL.applicationSupportDirectory.appending(path: "T-Utilities/Remote", directoryHint: .isDirectory)
         )
         isStarted = true
+        moveCodesToKeychain()
         updateHost()
     }
 
@@ -166,13 +168,40 @@ public final class RemoteModule: TUModule {
         }
     }
 
-    /// Adds the address, or replaces the one with the same id.
-    func save(_ address: SavedAddress) {
+    /// Adds the address, or replaces the one with the same id. The access code goes to the Keychain;
+    /// returns false, changing nothing in the settings, if that fails.
+    @discardableResult
+    func save(_ address: SavedAddress) -> Bool {
+        var address = address
+        let split = address.splitCode
+        // An unchanged link without its code means the Keychain couldn't be read: leave the code there.
+        if split != nil || !savedAddresses.contains(where: { $0.id == address.id && $0.link == address.link }) {
+            guard codes.set(split?.code, for: address.id.uuidString) else { return false }
+        }
+        if let split { address.link = split.link }
         if let index = savedAddresses.firstIndex(where: { $0.id == address.id }) {
             savedAddresses[index] = address
         } else {
             savedAddresses.append(address)
         }
+        return true
+    }
+
+    /// Earlier builds kept access codes in the settings.
+    func moveCodesToKeychain() {
+        for address in savedAddresses where address.splitCode != nil { save(address) }
+    }
+
+    func delete(_ address: SavedAddress) {
+        codes.set(nil, for: address.id.uuidString)
+        savedAddresses.removeAll { $0.id == address.id }
+    }
+
+    /// The address with the complete link, to open or edit it. Without its code, the page asks for it.
+    func withCode(_ address: SavedAddress) -> SavedAddress {
+        var address = address
+        address.link += codes.value(for: address.id.uuidString) ?? ""
+        return address
     }
 
     func connect(to url: URL?, name: String) {
@@ -273,17 +302,17 @@ private struct RemoteDesktopList: View {
                     .padding(.vertical, 6)
             }
             ForEach(module.savedAddresses) { address in
-                row(address.displayName, symbol: "bookmark", isOnline: true, url: address.url)
+                row(address.displayName, symbol: "bookmark", isOnline: true, url: { module.withCode(address).url })
             }
             ForEach(module.otherDesktops) { desktop in
-                row(desktop.name, symbol: "desktopcomputer", isOnline: desktop.isOnline, url: desktop.url)
+                row(desktop.name, symbol: "desktopcomputer", isOnline: desktop.isOnline, url: { desktop.url })
             }
         }
         .padding(.bottom, 4)
     }
 
-    private func row(_ name: String, symbol: String, isOnline: Bool, url: URL?) -> some View {
-        Button { module.connect(to: url, name: name) } label: {
+    private func row(_ name: String, symbol: String, isOnline: Bool, url: @escaping () -> URL?) -> some View {
+        Button { module.connect(to: url(), name: name) } label: {
             HStack(spacing: 8) {
                 Image(systemName: symbol)
                     .frame(width: 18)

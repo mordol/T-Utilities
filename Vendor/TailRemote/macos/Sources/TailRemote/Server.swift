@@ -452,6 +452,10 @@ actor HostHTTPServer {
         if path == "/" || path.hasPrefix("/display/") {
             return ("index.html", "text/html; charset=utf-8")
         }
+        // T-Utilities: the page loads its translations from here, not from upstream's CDN.
+        if path.hasPrefix("/i18n/"), path.hasSuffix(".json"), !path.dropFirst("/i18n/".count).contains("/") {
+            return (String(path.dropFirst()), "application/json")
+        }
         // The bundle ships flat, read-only web assets.
         let file = String(path.dropFirst())
         guard !file.contains("/") else { return nil }

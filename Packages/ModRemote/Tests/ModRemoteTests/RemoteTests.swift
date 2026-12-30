@@ -44,6 +44,13 @@ struct EmbeddedHostTests {
         #expect(device.body.contains("tailremote"))
         #expect(try await get("/", key: key).body.contains("<title>TailRemote</title>"))
         #expect(try await get("/panels.js", key: key).body.contains("github.com/mordol/T-Utilities"))
+        // Translations come from the host, not from upstream's CDN.
+        #expect(try await get("/", key: key).body.contains("__TAILREMOTE_I18N_BASE__ = '/i18n'"))
+        for language in ["de", "es", "fr", "ja", "ko", "pt", "zh-Hans", "zh-Hant"] {
+            let pack = try await get("/i18n/\(language).json", key: key)
+            #expect(pack.status == 200 && pack.body.contains("conn.reconnect"))
+        }
+        #expect(try await get("/i18n/x/ko.json", key: key).status == 404)
 
         await host.stop()
         #expect(host.state == .stopped)

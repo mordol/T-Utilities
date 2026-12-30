@@ -6,7 +6,9 @@
 ## Changes by T-Utilities (2026-12-29)
 
 - **Added**: `Package.swift` (builds the host as a library), `Embedding/` (lifecycle in place of upstream's `AppDelegate`, stand-ins for removed types), `mbedtls/include/module.modulemap`.
-- **Modified**: `web/panels.js` only (link to the source code in the display panel, AGPL-3.0 section 13).
+- **Modified**:
+  - `web/panels.js`: link to the source code in the display panel (AGPL-3.0 section 13).
+  - `web/index.html`, `macos/Sources/TailRemote/Server.swift`: non-English texts come from the bundled `web/i18n/*.json`, served under `/i18n/`, instead of `https://dl.tailremote.com`.
 - **Removed** from `macos/Sources/TailRemote`: `App`, `CLI`, `Updater*`, `AITroubleshoot`, `NonModalAlert`, `UI/`, `Platform/LoginItemService`, `Platform/PlatformPermissions`, `Platform/PrivilegedInputDaemon`. Not copied: Windows and Linux hosts, tests, packaging, docs.
 
 ## Differences from TailRemote.app
@@ -14,7 +16,6 @@
 - No Remote Unlock daemon (needs a Developer ID signature); input during secure entry is posted directly.
 - No self-update. Settings are in `~/Library/Application Support/T-Utilities/Remote/`.
 - `stop()` removes the Tailscale Serve route on port 7443, which TailRemote.app leaves in place.
-- As upstream, the web viewer loads non-English texts from `https://dl.tailremote.com`.
 
 ## Updating
 

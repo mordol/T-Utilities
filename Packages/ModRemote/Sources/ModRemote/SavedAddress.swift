@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 
 /// An address the user keeps in Settings, for desktops the tailnet search doesn't find (LAN links, other tailnets).
+/// Saved without the access code of a LAN link; that is in the Keychain (`RemoteModule.save`).
 struct SavedAddress: Codable, Equatable, Identifiable {
     var id = UUID()
     var name = ""
@@ -9,10 +10,19 @@ struct SavedAddress: Codable, Equatable, Identifiable {
 
     /// The link as a web address; https if no scheme is given. Nil if it can't be opened.
     var url: URL? {
-        let text = link.trimmingCharacters(in: .whitespacesAndNewlines)
+        var text = link.trimmingCharacters(in: .whitespacesAndNewlines)
+        // A LAN link without its code: the start page asks for it.
+        if text.lowercased().hasSuffix("/t/") { text.removeLast(2) }
         guard let url = URL(string: text.contains("://") ? text : "https://" + text),
               ["http", "https"].contains(url.scheme?.lowercased()), url.host()?.isEmpty == false else { return nil }
         return url
+    }
+
+    /// Splits `http://<ip>:7444/t/<code>` or `…?token=<code>` before the code. Nil if the link has none.
+    var splitCode: (link: String, code: String)? {
+        let text = link.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let match = text.wholeMatch(of: /((?:[^\/]*\/\/)?[^\/]+\/t\/|[^#]*?[?&]token=)(.+)/.ignoresCase()) else { return nil }
+        return (String(match.1), String(match.2))
     }
 
     var displayName: String {
@@ -36,8 +46,8 @@ struct SavedAddressSection: View {
                     }
                     .lineLimit(1)
                     Spacer()
-                    Button("수정") { editing = address }
-                    Button("삭제", role: .destructive) { module.savedAddresses.removeAll { $0.id == address.id } }
+                    Button("수정") { editing = module.withCode(address) }
+                    Button("삭제", role: .destructive) { module.delete(address) }
                 }
             }
             Button("주소 추가…") { editing = SavedAddress() }
@@ -53,7 +63,9 @@ struct SavedAddressSection: View {
 
 private struct SavedAddressEditor: View {
     @State var address: SavedAddress
-    let onSave: (SavedAddress) -> Void
+    /// Returns false if the access code can't be stored.
+    let onSave: (SavedAddress) -> Bool
+    @State private var hasFailed = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -62,6 +74,9 @@ private struct SavedAddressEditor: View {
             TextField("주소", text: $address.link, prompt: Text("https://my-mac.tail1234.ts.net:7443"))
             Text("상대 컴퓨터의 설정 → Remote에 나오는 Tailscale 주소나 LAN 주소를 그대로 붙여 넣으세요.")
                 .font(.caption).foregroundStyle(.secondary)
+            if hasFailed {
+                Text("접속 코드를 Keychain에 저장하지 못했습니다.").foregroundStyle(.red)
+            }
         }
         .formStyle(.grouped)
         .frame(width: 440)
@@ -69,8 +84,7 @@ private struct SavedAddressEditor: View {
             ToolbarItem(placement: .cancellationAction) { Button("취소") { dismiss() } }
             ToolbarItem(placement: .confirmationAction) {
                 Button("저장") {
-                    onSave(address)
-                    dismiss()
+                    if onSave(address) { dismiss() } else { hasFailed = true }
                 }
                 .disabled(address.url == nil)
             }

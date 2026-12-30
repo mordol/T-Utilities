@@ -33,6 +33,7 @@
     <link rel="modulepreload" href="/transfer-queue.js" />
     <link rel="modulepreload" href="/zoom.js" />
     <script>
+      window.__TAILREMOTE_I18N_BASE__ = '/i18n';
       if (location.search.includes('token=')) {
         const u = new URL(location.href);
         u.searchParams.delete('token');
