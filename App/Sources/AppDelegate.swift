@@ -35,8 +35,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Accessory apps have no visible menu bar, but text fields still need Edit menu key equivalents (⌘C/⌘V…).
+    /// The first menu is the app menu, seen while a module shows the app in the Dock.
     private func makeMainMenu() -> NSMenu {
         let main = NSMenu()
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "T-Utilities 가리기", action: #selector(NSApplication.hide(_:)), keyEquivalent: "")
+        appItem.submenu = appMenu
+        main.addItem(appItem)
         let editItem = NSMenuItem()
         let edit = NSMenu(title: "Edit")
         edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")

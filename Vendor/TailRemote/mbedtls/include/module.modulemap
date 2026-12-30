@@ -1,0 +1,3 @@
+// T-Utilities addition: exposes no headers, so C sources include them textually. TailRTC defines
+// MBEDTLS_ALLOW_PRIVATE_ACCESS before including them, which a precompiled module would ignore.
+module CMbedTLS {}

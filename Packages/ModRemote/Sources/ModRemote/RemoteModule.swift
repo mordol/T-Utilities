@@ -1,11 +1,15 @@
 import AppKit
+import CoreImage.CIFilterBuiltins
 import SwiftUI
+import TailRemoteHost
 import TUCore
 import TUUI
 
-/// Mac ↔ Mac remote control over Tailscale. Every Mac is both host (shares its screen while "원격 접속 허용" is on)
-/// and client (opens a viewer window). Tailscale is the security boundary: the host listens only on its 100.x
-/// address and only accepts tailnet peers.
+// Host and web viewer are TailRemote (AGPL-3.0, © Lewis Orton) — https://github.com/lewisorton/tailremote
+
+/// Remote control of this Mac from any browser. The vendored TailRemote host streams the screen over WebRTC while
+/// "원격 접속 허용" is on; other desktops on the tailnet that run it open in a `ViewerWindow`.
+/// Tailscale is the security boundary; access from a LAN is a separate switch with an access code.
 @MainActor
 @Observable
 public final class RemoteModule: TUModule {
@@ -15,45 +19,54 @@ public final class RemoteModule: TUModule {
         symbol: "display.2",
         requiredPermissions: [.screenRecording, .accessibility],
         hasPopoverSection: true,
-        enabledByDefault: false
+        enabledByDefault: false,
+        // Same ports and Tailscale Serve route.
+        conflictingBundleIDs: ["com.reddawn.tailremote"],
+        isBeta: true
     )
-
-    static let defaultMaxWidth = 1920
-    /// While hosting is on: how often a missing listener (no Tailscale yet, address changed) is retried.
-    static let listenerCheckInterval: Duration = .seconds(15)
 
     @ObservationIgnored private let settings: ModuleSettings
     @ObservationIgnored private let popover: PopoverControl
     @ObservationIgnored private let log: ModuleLog
-    @ObservationIgnored private var maintenance: Task<Void, Never>?
-    @ObservationIgnored private var viewer: ViewerWindowController?
-    private(set) var host: RemoteHost?
-    /// Last `tailscale status`; nil when the CLI is missing or Tailscale is not running.
-    private(set) var tailnet: Tailnet.Status?
+    @ObservationIgnored private var isStarted = false
+    @ObservationIgnored private var viewerWindows: [URL: ViewerWindow] = [:] {
+        didSet {
+            // In the Dock and ⌘Tab like any app, but only while a remote window is open.
+            guard viewerWindows.isEmpty != oldValue.isEmpty else { return }
+            NSApp.setActivationPolicy(viewerWindows.isEmpty ? .accessory : .regular)
+            NSApp.applicationIconImage = viewerWindows.isEmpty ? nil : EmbeddedHost.icon
+        }
+    }
+    @ObservationIgnored private let codes = Keychain(service: "com.taegyu.tutilities.remote")
+    let host = EmbeddedHost()
+    private(set) var desktops: [RemoteDesktop] = []
+    private(set) var discoveryError: String?
     private(set) var isRefreshing = false
     /// macOS Application Firewall, as it applies to this app; read when hosting is turned on and in Settings.
     private(set) var firewall: Firewall.State?
 
-    /// Host side. Off by default: nobody can connect until the user turns it on.
+    /// Off by default: nobody can connect until the user turns it on.
     var isListening: Bool {
         didSet {
             settings.set(isListening, for: "listening")
-            updateListener()
+            updateHost()
         }
+    }
+    /// Also accept viewers from the LAN (plain HTTP signaling, access code). Off by default.
+    var allowsDirect: Bool {
+        didSet {
+            settings.set(allowsDirect, for: "allowsDirect")
+            host.setAllowsDirect(allowsDirect)
+        }
+    }
+    var savedAddresses: [SavedAddress] {
+        didSet { settings.set(try? JSONEncoder().encode(savedAddresses), for: "savedAddresses") }
     }
     var isExpanded: Bool {
         didSet {
             settings.set(isExpanded, for: "expanded")
-            if isExpanded { refreshPeers() }
+            if isExpanded { refreshDesktops() }
         }
-    }
-    /// Stream width limit asked of hosts; the viewer can change it during a session.
-    var maxWidth: Int {
-        didSet { settings.set(maxWidth, for: "maxWidth") }
-    }
-    /// MagicDNS names or 100.x addresses added by hand.
-    var manualPeers: [String] {
-        didSet { settings.set(manualPeers, for: "manualPeers") }
     }
 
     public init(context: ModuleContext) {
@@ -61,56 +74,54 @@ public final class RemoteModule: TUModule {
         popover = context.popover
         log = context.log
         isListening = context.settings.value("listening", default: false)
+        allowsDirect = context.settings.value("allowsDirect", default: false)
+        savedAddresses = (try? JSONDecoder().decode(
+            [SavedAddress].self, from: context.settings.value("savedAddresses", default: Data())
+        )) ?? []
         isExpanded = context.settings.value("expanded", default: false)
-        maxWidth = context.settings.value("maxWidth", default: Self.defaultMaxWidth)
-        manualPeers = context.settings.value("manualPeers", default: [String]())
     }
 
     public func start() async throws {
-        let host = RemoteHost(log: log)
-        host.peerName = { [weak self] address in
-            self?.tailnet?.peers.first { $0.address == address }?.name
-        }
-        self.host = host
-        updateListener()
-        maintenance = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: Self.listenerCheckInterval)
-                self?.checkListener()
-            }
-        }
-        refreshPeers()
+        EmbeddedHost.useSupportDirectory(
+            URL.applicationSupportDirectory.appending(path: "T-Utilities/Remote", directoryHint: .isDirectory)
+        )
+        isStarted = true
+        moveCodesToKeychain()
+        updateHost()
     }
 
     public func stop() async {
-        maintenance?.cancel()
-        maintenance = nil
-        viewer?.close()
-        viewer = nil
-        host?.stop()
-        host = nil
-        tailnet = nil
+        isStarted = false
+        for viewer in viewerWindows.values { viewer.close() }
+        await hostUpdate?.value  // A stop already in progress must finish before the app may quit.
+        await host.stop()
+        desktops = []
     }
 
     // MARK: - Host
 
-    private func updateListener() {
-        guard let host else { return }
-        if isListening {
-            host.start()
-            refreshFirewall()
-        } else {
-            host.stop()
+    @ObservationIgnored private var hostUpdate: Task<Void, Never>?
+
+    /// Applies `isListening`, one change at a time: stopping takes a moment, and the ports are free only after it.
+    private func updateHost() {
+        let previous = hostUpdate
+        hostUpdate = Task { [weak self] in
+            await previous?.value
+            guard let self, isStarted else { return }
+            if isListening {
+                host.start(allowsDirect: allowsDirect)
+                refreshFirewall()
+            } else {
+                await host.stop()
+            }
         }
     }
 
-    /// Starts the listener once Tailscale is up, and rebinds when this Mac's Tailscale address changes.
-    private func checkListener() {
-        guard isListening, let host else { return }
-        if case .listening(let address) = host.state, address == Tailnet.localAddress() { return }
-        if host.session != nil { return }
-        host.stop()
-        host.start()
+    func retryHost() {
+        Task { [weak self] in
+            await self?.host.stop()
+            self?.updateHost()
+        }
     }
 
     func refreshFirewall() {
@@ -120,48 +131,86 @@ public final class RemoteModule: TUModule {
         }
     }
 
-    func endHostSession() {
-        host?.endSession(reason: "호스트에서 연결을 끊었습니다")
+    /// "MacBook, LAN 기기", or nil if nobody is connected.
+    var viewerNames: String? {
+        host.viewers.isEmpty ? nil : host.viewers.map { $0 ?? "LAN 기기" }.joined(separator: ", ")
     }
 
     // MARK: - Client
 
-    var peers: [RemotePeer] {
-        let found = tailnet?.peers ?? []
-        let manual = manualPeers
-            .filter { address in !found.contains { $0.address == address } }
-            .map { RemotePeer(address: $0, name: $0, isOnline: true, isManual: true) }
-        return found + manual
-    }
-
-    func refreshPeers() {
-        guard !isRefreshing else { return }
+    func refreshDesktops() {
+        guard isStarted, !isRefreshing else { return }
         isRefreshing = true
         Task { [weak self] in
-            let status = await Tailnet.status()
+            let result: Result<[RemoteDesktop], Error>
+            do { result = .success(try await RemoteDesktop.discover()) } catch { result = .failure(error) }
             guard let self else { return }
-            tailnet = status
             isRefreshing = false
+            guard isStarted else { return }
+            switch result {
+            case .success(let found):
+                desktops = found
+                discoveryError = nil
+            case .failure(let error):
+                desktops = []
+                discoveryError = error.localizedDescription
+                log.logger.info("discovery failed: \(error.localizedDescription)")
+            }
         }
     }
 
-    func connect(to peer: RemotePeer) {
+    /// Desktops found on the tailnet, without those already saved.
+    var otherDesktops: [RemoteDesktop] {
+        let saved = Set(savedAddresses.compactMap { $0.url?.host()?.lowercased() })
+        return desktops.filter { desktop in
+            guard let host = desktop.url?.host()?.lowercased() else { return true }
+            return !saved.contains(host)
+        }
+    }
+
+    /// Adds the address, or replaces the one with the same id. The access code goes to the Keychain;
+    /// returns false, changing nothing in the settings, if that fails.
+    @discardableResult
+    func save(_ address: SavedAddress) -> Bool {
+        var address = address
+        let split = address.splitCode
+        // An unchanged link without its code means the Keychain couldn't be read: leave the code there.
+        if split != nil || !savedAddresses.contains(where: { $0.id == address.id && $0.link == address.link }) {
+            guard codes.set(split?.code, for: address.id.uuidString) else { return false }
+        }
+        if let split { address.link = split.link }
+        if let index = savedAddresses.firstIndex(where: { $0.id == address.id }) {
+            savedAddresses[index] = address
+        } else {
+            savedAddresses.append(address)
+        }
+        return true
+    }
+
+    /// Earlier builds kept access codes in the settings.
+    func moveCodesToKeychain() {
+        for address in savedAddresses where address.splitCode != nil { save(address) }
+    }
+
+    func delete(_ address: SavedAddress) {
+        codes.set(nil, for: address.id.uuidString)
+        savedAddresses.removeAll { $0.id == address.id }
+    }
+
+    /// The address with the complete link, to open or edit it. Without its code, the page asks for it.
+    func withCode(_ address: SavedAddress) -> SavedAddress {
+        var address = address
+        address.link += codes.value(for: address.id.uuidString) ?? ""
+        return address
+    }
+
+    func connect(to url: URL?, name: String) {
         popover.close()
-        viewer?.close()
-        let viewer = ViewerWindowController(peer: peer, maxWidth: maxWidth)
-        viewer.onClose = { [weak self, weak viewer] in
-            guard let self, self.viewer === viewer else { return }
-            self.viewer = nil
-        }
-        viewer.onMaxWidthChange = { [weak self] width in self?.maxWidth = width }
-        self.viewer = viewer
+        guard let url else { return }
+        let viewer = viewerWindows[url] ?? ViewerWindow(name: name, url: url)
+        viewer.onClose = { [weak self] in self?.viewerWindows[url] = nil }
+        viewerWindows[url] = viewer
         viewer.show()
-    }
-
-    func addManualPeer(_ text: String) {
-        let address = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !address.isEmpty, !manualPeers.contains(address) else { return }
-        manualPeers.append(address)
     }
 
     // MARK: - TUModule
@@ -170,24 +219,22 @@ public final class RemoteModule: TUModule {
         guard isListening else { return .running }
         if !Permission.screenRecording.isGranted { return .needsPermission(.screenRecording) }
         if !Permission.accessibility.isGranted { return .needsPermission(.accessibility) }
-        switch host?.state {
-        case .waitingForTailscale: return .degraded("Tailscale 연결 필요")
-        case .failed(let message): return .error(message)
-        default: return .running
-        }
+        if case .failed(let message) = host.state { return .error(message) }
+        if host.tailnetError != nil, !allowsDirect { return .degraded("Tailscale 연결 필요") }
+        return .running
     }
 
     public var statusItemText: String? {
-        host?.session != nil ? "원격" : nil
+        host.viewers.isEmpty ? nil : "원격"
     }
 
     public func popoverWillShow() {
-        if isExpanded { refreshPeers() }
+        if isExpanded { refreshDesktops() }
     }
 
     public func makeQuickMenuItems() -> [NSMenuItem] {
-        guard let name = host?.sessionPeerName else { return [] }
-        return [ClosureMenuItem("원격 세션 끊기 (\(name))") { [weak self] in self?.endHostSession() }]
+        guard let names = viewerNames else { return [] }
+        return [ClosureMenuItem("원격 세션 끊기 (\(names))") { [weak self] in self?.host.disconnectViewers() }]
     }
 
     public func makePopoverSection() -> AnyView? {
@@ -208,82 +255,88 @@ private struct RemoteSectionView: View {
         VStack(spacing: 0) {
             SectionRow(symbol: RemoteModule.descriptor.symbol, title: "Remote") {
                 HStack(spacing: 8) {
-                    if module.host?.session != nil {
+                    if !module.host.viewers.isEmpty {
                         Text("연결됨").foregroundStyle(.green)
                     }
                     Toggle("원격 접속 허용", isOn: $module.isListening)
                         .toggleStyle(.switch)
                         .controlSize(.mini)
                         .labelsHidden()
-                        .help("이 Mac에 원격 접속 허용 (Tailscale 기기만)")
+                        .help("이 Mac에 원격 접속 허용")
                     Image(systemName: module.isExpanded ? "chevron.down" : "chevron.right")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 }
             }
             .onTapGesture { module.isExpanded.toggle() }
-            .help("접속할 Mac 목록")
+            .help("접속할 컴퓨터 목록")
 
             if module.isExpanded {
-                RemotePeerList(module: module)
+                RemoteDesktopList(module: module)
             }
         }
     }
 }
 
-private struct RemotePeerList: View {
+private struct RemoteDesktopList: View {
     let module: RemoteModule
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            if let name = module.host?.sessionPeerName {
+            if let names = module.viewerNames {
                 HStack {
-                    Label("\(name)에서 이 Mac에 접속 중", systemImage: "dot.radiowaves.left.and.right")
+                    Label("\(names)에서 이 Mac에 접속 중", systemImage: "dot.radiowaves.left.and.right")
                         .foregroundStyle(.green)
                     Spacer()
-                    Button("끊기", action: module.endHostSession).controlSize(.small)
+                    Button("끊기", action: module.host.disconnectViewers).controlSize(.small)
                 }
                 .font(.caption)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 4)
             }
-            let peers = module.peers
-            if peers.isEmpty {
-                Text(module.isRefreshing ? "Mac을 찾는 중…" : emptyMessage)
+            if module.desktops.isEmpty, module.savedAddresses.isEmpty {
+                Text(module.isRefreshing ? "컴퓨터를 찾는 중…" : emptyMessage)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
             }
-            ForEach(peers) { peer in
-                Button { module.connect(to: peer) } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "desktopcomputer")
-                            .frame(width: 18)
-                            .foregroundStyle(.secondary)
-                        Text(peer.name).lineLimit(1)
-                        Spacer(minLength: 8)
-                        if !peer.isOnline {
-                            Text("오프라인").font(.caption).foregroundStyle(.tertiary)
-                        }
-                    }
-                    .opacity(peer.isOnline ? 1 : 0.5)
-                    .padding(.leading, 30)
-                    .padding(.trailing, 12)
-                    .padding(.vertical, 5)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("\(peer.address)에 접속")
+            ForEach(module.savedAddresses) { address in
+                row(address.displayName, symbol: "bookmark", isOnline: true, url: { module.withCode(address).url })
+            }
+            ForEach(module.otherDesktops) { desktop in
+                row(desktop.name, symbol: "desktopcomputer", isOnline: desktop.isOnline, url: { desktop.url })
             }
         }
         .padding(.bottom, 4)
     }
 
+    private func row(_ name: String, symbol: String, isOnline: Bool, url: @escaping () -> URL?) -> some View {
+        Button { module.connect(to: url(), name: name) } label: {
+            HStack(spacing: 8) {
+                Image(systemName: symbol)
+                    .frame(width: 18)
+                    .foregroundStyle(.secondary)
+                Text(name).lineLimit(1)
+                Spacer(minLength: 8)
+                if !isOnline {
+                    Text("오프라인").font(.caption).foregroundStyle(.tertiary)
+                }
+            }
+            .opacity(isOnline ? 1 : 0.5)
+            .padding(.leading, 30)
+            .padding(.trailing, 12)
+            .padding(.vertical, 5)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!isOnline)
+        .help("\(name) 화면 열기")
+    }
+
     private var emptyMessage: String {
-        module.tailnet == nil
-            ? "Tailscale을 찾을 수 없습니다. Tailscale을 실행하거나 설정에서 Mac을 직접 추가하세요."
-            : "접속할 수 있는 Mac이 없습니다"
+        module.discoveryError.map { "Tailscale에서 찾지 못했습니다: \($0)" }
+            ?? "접속할 수 있는 컴퓨터가 없습니다. 상대 컴퓨터에서 원격 접속을 허용했는지 확인하세요."
     }
 }
 
@@ -291,92 +344,132 @@ private struct RemotePeerList: View {
 
 private struct RemoteSettingsView: View {
     @Bindable var module: RemoteModule
-    @State private var newPeer = ""
 
     var body: some View {
         Form {
+            SavedAddressSection(module: module)
+
             Section {
                 Toggle("이 Mac에 원격 접속 허용", isOn: $module.isListening)
                 LabeledContent("상태") { hostState }
-                if let name = module.host?.sessionPeerName {
+                if let names = module.viewerNames {
                     LabeledContent("접속 중") {
                         HStack {
-                            Text(name)
-                            Button("끊기", action: module.endHostSession)
+                            Text(names)
+                            Button("끊기", action: module.host.disconnectViewers)
                         }
                     }
-                } else if let reason = module.host?.lastSessionEnd {
-                    LabeledContent("마지막 세션") { Text(reason).foregroundStyle(.secondary) }
                 }
                 FirewallRow(state: module.firewall)
                 PermissionRow(permission: .screenRecording, purpose: "화면 보내기")
-                PermissionRow(permission: .accessibility, purpose: "마우스·키보드 받기")
+                PermissionRow(permission: .accessibility, purpose: "마우스·키보드 받기, 시스템 단축키 보내기")
             } header: {
                 Text("호스트 (이 Mac)")
             } footer: {
-                Text("켜 두면 같은 Tailscale 네트워크(tailnet)의 기기가 승인 없이 이 Mac을 보고 조작할 수 있습니다. Tailscale 주소(100.x)에서만 기다리며, 동시 접속은 1개, 10분 동안 입력이 없으면 연결을 끊습니다. 잠긴 Mac은 잠금 화면이 보이고 암호를 입력해 열 수 있습니다.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                caption("켜 두면 같은 Tailscale 네트워크(tailnet)의 기기가 승인 없이 브라우저로 이 Mac을 보고 조작할 수 있습니다. Tailscale 관리 콘솔에서 MagicDNS와 HTTPS 인증서를 켜야 합니다.")
             }
 
-            Section("접속 (다른 Mac 보기)") {
-                Picker("전송 해상도", selection: $module.maxWidth) {
-                    ForEach(ViewerWindowController.widthChoices, id: \.self) { width in
-                        Text("최대 폭 \(width)px").tag(width)
+            if module.isListening {
+                Section("Tailscale 주소") {
+                    if let url = module.host.tailnetURL {
+                        LinkRow(link: url.absoluteString)
+                        QRCodeRow(link: url.absoluteString)
+                    } else {
+                        Text(module.host.tailnetError ?? "연결 중…").foregroundStyle(.secondary)
                     }
                 }
-                Text("접속 중에도 창 제목 표시줄에서 바꿀 수 있습니다. 30fps가 상한입니다.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
 
             Section {
-                ForEach(module.manualPeers, id: \.self) { address in
-                    HStack {
-                        Text(address)
-                        Spacer()
-                        Button(role: .destructive) {
-                            module.manualPeers.removeAll { $0 == address }
-                        } label: {
-                            Image(systemName: "minus.circle")
-                        }
-                        .buttonStyle(.borderless)
-                    }
+                Toggle("LAN에서 접속 허용", isOn: $module.allowsDirect)
+                if let error = module.host.directError {
+                    Text(error).foregroundStyle(.red)
                 }
-                HStack {
-                    TextField("MagicDNS 이름 또는 100.x 주소", text: $newPeer)
-                        .onSubmit(add)
-                    Button("추가", action: add).disabled(newPeer.trimmingCharacters(in: .whitespaces).isEmpty)
+                ForEach(module.host.directLinks, id: \.self) { LinkRow(link: $0) }
+                if !module.host.directLinks.isEmpty {
+                    Button("접속 코드 새로 만들기", action: module.host.renewDirectCode)
                 }
             } header: {
-                Text("직접 추가한 Mac")
+                Text("LAN (Tailscale 없이)")
             } footer: {
-                Text("Tailscale에 로그인된 macOS 기기는 팝오버 목록에 자동으로 나옵니다. 목록에 없는 Mac만 여기 추가하세요.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                caption("주소에 든 접속 코드를 아는 기기는 이 Mac을 조작할 수 있습니다. 암호화되지 않은 HTTP로 연결을 시작하므로 믿을 수 있는 네트워크에서만 켜세요.")
+            }
+
+            Section {
+                Link("TailRemote (AGPL-3.0, © Lewis Orton)", destination: URL(string: "https://github.com/lewisorton/tailremote")!)
+            } footer: {
+                caption("다른 컴퓨터에 접속할 때는 팝오버 목록에서 고르면 창에 화면이 열립니다. 창이 활성화된 동안 ⌘Tab, ⌘Space 같은 시스템 단축키도 상대 컴퓨터로 갑니다(⌥⌘Esc 제외). 이 Mac으로 돌아오려면 다른 창을 클릭하세요. 상대 컴퓨터에는 T-Utilities 새 버전이나 TailRemote가 필요합니다.")
             }
         }
         .formStyle(.grouped)
-        .onAppear { module.refreshFirewall() }
+        .onAppear {
+            module.refreshFirewall()
+            module.host.refreshDirectLinks()
+        }
     }
 
     @ViewBuilder
     private var hostState: some View {
-        switch module.host?.state {
-        case .listening(let address):
-            Text("\(address):\(String(Tailnet.port))에서 대기 중").foregroundStyle(.green)
-        case .waitingForTailscale:
-            Text("Tailscale 연결 필요").foregroundStyle(.orange)
+        switch module.host.state {
+        case .listening:
+            Text("대기 중").foregroundStyle(.green)
+        case .starting:
+            Text("시작하는 중…").foregroundStyle(.secondary)
         case .failed(let message):
-            Text(message).foregroundStyle(.red)
-        case .stopped, nil:
+            HStack {
+                Text(message).foregroundStyle(.red)
+                Button("다시 시도", action: module.retryHost)
+            }
+        case .stopped:
             Text("꺼짐").foregroundStyle(.secondary)
         }
     }
 
-    private func add() {
-        module.addManualPeer(newPeer)
-        newPeer = ""
+    private func caption(_ text: String) -> some View {
+        Text(text).font(.caption).foregroundStyle(.secondary)
+    }
+}
+
+private struct LinkRow: View {
+    let link: String
+
+    var body: some View {
+        HStack {
+            Text(link).textSelection(.enabled)
+            Spacer()
+            Button("복사") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(link, forType: .string)
+            }
+        }
+    }
+}
+
+private struct QRCodeRow: View {
+    let link: String
+
+    var body: some View {
+        LabeledContent("휴대폰이나 태블릿의 카메라로 찍으면 열립니다. 그 기기도 같은 Tailscale 네트워크에 연결되어 있어야 합니다.") {
+            if let image = QRCode.image(for: link) {
+                Image(image, scale: 1, label: Text("Tailscale 주소 QR 코드"))
+                    .interpolation(.none)
+                    .resizable()
+                    .frame(width: 120, height: 120)
+                    .padding(10)
+                    .background(.white, in: .rect(cornerRadius: 8))  // Scanners need a light margin, also in dark mode.
+            }
+        }
+    }
+}
+
+enum QRCode {
+    /// One pixel per module; scale it up without interpolation.
+    static func image(for text: String) -> CGImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(text.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage else { return nil }
+        return CIContext().createCGImage(output, from: output.extent)
     }
 }
 

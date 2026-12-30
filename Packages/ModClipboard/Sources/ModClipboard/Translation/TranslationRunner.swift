@@ -1,37 +1,18 @@
 import Foundation
-import Security
+import TUCore
 
 /// API keys live in the login Keychain, never in the settings plist.
 enum TranslationKeychain {
-    private static let service = "com.taegyu.tutilities.translation"
+    private static let keychain = Keychain(service: "com.taegyu.tutilities.translation")
 
     static func key(for engine: TranslationEngine) -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: engine.rawValue,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess, let data = result as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        keychain.value(for: engine.rawValue)
     }
 
     /// Empty removes the key.
     @discardableResult
     static func setKey(_ key: String, for engine: TranslationEngine) -> Bool {
-        let base: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: engine.rawValue,
-        ]
-        SecItemDelete(base as CFDictionary)
-        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return true }
-        var item = base
-        item[kSecValueData as String] = Data(trimmed.utf8)
-        return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
+        keychain.set(key.trimmingCharacters(in: .whitespacesAndNewlines), for: engine.rawValue)
     }
 }
 

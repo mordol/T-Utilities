@@ -10,9 +10,17 @@ let package = Package(
     dependencies: [
         .package(path: "../TUCore"),
         .package(path: "../TUUI"),
+        // Vendored TailRemote host, embedded as a library (Vendor/TailRemote/VENDORING.md).
+        .package(path: "../../Vendor/TailRemote"),
     ],
     targets: [
-        .target(name: "ModRemote", dependencies: ["TUCore", "TUUI"]),
-        .testTarget(name: "ModRemoteTests", dependencies: ["ModRemote"]),
+        .target(
+            name: "ModRemote",
+            dependencies: ["TUCore", "TUUI", .product(name: "TailRemoteHost", package: "TailRemote")]
+        ),
+        .testTarget(
+            name: "ModRemoteTests",
+            dependencies: ["ModRemote", .product(name: "TailRemoteHost", package: "TailRemote")]
+        ),
     ]
 )
