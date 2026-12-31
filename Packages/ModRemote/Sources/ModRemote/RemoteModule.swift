@@ -398,7 +398,7 @@ private struct RemoteSettingsView: View {
             Section {
                 Link("TailRemote (AGPL-3.0, © Lewis Orton)", destination: URL(string: "https://github.com/lewisorton/tailremote")!)
             } footer: {
-                caption("다른 컴퓨터에 접속할 때는 팝오버 목록에서 고르면 창에 화면이 열립니다. 창이 활성화된 동안 ⌘Tab, ⌘Space 같은 시스템 단축키도 상대 컴퓨터로 갑니다(⌥⌘Esc 제외). 이 Mac으로 돌아오려면 다른 창을 클릭하세요. 상대 컴퓨터에는 T-Utilities 새 버전이나 TailRemote가 필요합니다.")
+                caption("다른 컴퓨터에 접속할 때는 팝오버 목록에서 고르면 창에 화면이 열립니다. 창이 활성화된 동안 ⌘Tab, ⌘Space 같은 시스템 단축키도 상대 컴퓨터로 갑니다(⌥⌘Esc 제외). 이 Mac으로 돌아오려면 다른 창을 클릭하세요. 이 Mac에서 복사한 텍스트와 이미지는 창을 활성화할 때 상대 컴퓨터의 클립보드로 보냅니다(암호 관리자가 숨김으로 표시한 내용 제외). 파일은 창에서 ⌘V를 누르면 전달됩니다. 상대 컴퓨터에는 T-Utilities 새 버전이나 TailRemote가 필요합니다.")
             }
         }
         .formStyle(.grouped)

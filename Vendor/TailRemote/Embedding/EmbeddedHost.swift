@@ -49,11 +49,14 @@ public final class EmbeddedHost {
 
     // MARK: - Lifecycle
 
-    /// `usesTailnet: false` skips Tailscale and display restoring, for tests.
-    public func start(allowsDirect: Bool, port: UInt16 = defaultPort, usesTailnet: Bool = true) {
+    /// `usesTailnet: false` skips Tailscale and display restoring, for tests; they also pass their own `pasteboard`.
+    public func start(
+        allowsDirect: Bool, port: UInt16 = defaultPort, usesTailnet: Bool = true, pasteboard: NSPasteboard = .general
+    ) {
         guard host == nil else { return }
         state = .starting
         let host = HostController(displays: PlatformDisplays(settingsURL: SettingsStore.defaultURL))
+        host.transfer.pasteboard = pasteboard
         let server = makeServer(host: host, port: port)
         self.host = host
         self.server = server

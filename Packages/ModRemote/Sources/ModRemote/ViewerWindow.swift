@@ -7,6 +7,7 @@ import WebKit
 /// A window with another desktop's web viewer. Unlike in a browser, the page gets every key first; while the window
 /// is key, an event tap also hands it the shortcuts macOS would act on here (⌘Tab, ⌘Space, ⌃←…).
 /// The tap needs Accessibility; without it only those system shortcuts stay local.
+/// Text or an image copied on this Mac goes to the remote clipboard when the window becomes key.
 @MainActor
 final class ViewerWindow: NSObject {
     /// Called once the window has closed; the module drops its reference.
@@ -15,12 +16,20 @@ final class ViewerWindow: NSObject {
     let window: NSWindow
     let webView: WKWebView
     private let url: URL
+    private let pasteboard: NSPasteboard
+    private let takesShortcuts: Bool
+    private var isActive = false
+    /// The clipboard the remote already has; nil before the first one was sent.
+    private var syncedChangeCount: Int?
     private lazy var tap = SupervisedEventTap(types: [.keyDown, .keyUp], probeType: .keyUp) { [weak self] _, event in
         self?.take(event) ?? false
     }
 
-    init(name: String, url: URL) {
+    /// Tests pass their own `pasteboard` and install no event tap.
+    init(name: String, url: URL, pasteboard: NSPasteboard = .general, takesShortcuts: Bool = true) {
         self.url = url
+        self.pasteboard = pasteboard
+        self.takesShortcuts = takesShortcuts
         let configuration = WKWebViewConfiguration()
         configuration.mediaTypesRequiringUserActionForPlayback = []
         // WebKit lets a page write the clipboard only right after a click; text copied on the remote arrives later.
@@ -81,14 +90,43 @@ final class ViewerWindow: NSObject {
         if key.type == .keyDown, window.performKeyEquivalent(with: key) { return }
         window.sendEvent(key)
     }
+
+    // MARK: - Clipboard
+
+    /// Sends the clipboard to the remote if it changed on this Mac since the last time.
+    private func sendClipboard() {
+        let changeCount = pasteboard.changeCount
+        guard isActive, !webView.isLoading, changeCount != syncedChangeCount else { return }
+        let previous = syncedChangeCount
+        syncedChangeCount = changeCount
+        guard let content = ClipboardContent(pasteboard) else { return }
+        Task { [weak self, webView] in
+            let script = await content.script()
+            do {
+                _ = try await webView.callAsyncJavaScript(script.body, arguments: script.arguments, contentWorld: .page)
+            } catch {
+                // Not signed in yet, or the connection was lost: try again when the window becomes key.
+                if let self, syncedChangeCount == changeCount { syncedChangeCount = previous }
+            }
+        }
+    }
 }
 
 extension ViewerWindow: NSWindowDelegate {
-    func windowDidBecomeKey(_ notification: Notification) { tap.start() }
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard window.contentView === webView else { return }
+        if takesShortcuts { tap.start() }
+        isActive = true
+        sendClipboard()
+    }
 
-    func windowDidResignKey(_ notification: Notification) { tap.stop() }
+    func windowDidResignKey(_ notification: Notification) {
+        isActive = false
+        tap.stop()
+    }
 
     func windowWillClose(_ notification: Notification) {
+        isActive = false
         tap.stop()
         webView.stopLoading()
         webView.configuration.userContentController.removeAllScriptMessageHandlers()
@@ -101,8 +139,9 @@ extension ViewerWindow: NSWindowDelegate {
 extension ViewerWindow: WKScriptMessageHandler {
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let text = message.body as? String else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        syncedChangeCount = pasteboard.changeCount  // It came from the remote: don't send it back.
     }
 }
 
@@ -151,6 +190,8 @@ extension ViewerWindow: WKNavigationDelegate, WKDownloadDelegate {
         guard (error as? URLError)?.code != .cancelled else { return }
         NSAlert(error: error).beginSheetModal(for: window)
     }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { sendClipboard() }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         guard (error as? URLError)?.code != .cancelled, window.isVisible else { return }
